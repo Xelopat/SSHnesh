@@ -97,7 +97,7 @@ struct McpPreferences {
 pub(crate) fn mcp_enabled(profiles: &Path) -> std::io::Result<bool> {
     match std::fs::read(profiles.with_file_name("mcp-preferences.json")) {
         Ok(data) => Ok(serde_json::from_slice::<McpPreferences>(&data)?.enabled),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }

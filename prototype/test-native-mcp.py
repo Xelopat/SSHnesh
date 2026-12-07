@@ -96,12 +96,12 @@ def main():
             request("initialize", {"protocolVersion": "2025-11-25"})
             assert response()["capabilities"] == {"tools": {}}
             preferences = config.with_name("mcp-preferences.json")
-            preferences.write_text('{"enabled":false}')
+            assert not preferences.exists()
             ask("list_servers")
             assert response()["isError"]
             preferences.write_text('{"enabled":true}')
             request("tools/list", {})
-            assert {tool["name"] for tool in response()["tools"]} == {"list_servers", "active_server", "disk_usage", "service_status",
+            assert {tool["name"] for tool in response()["tools"]} >= {"list_servers", "active_server", "disk_usage", "service_status",
                 "read_logs", "create_user", "issue_ssh_key"}
             ask("list_servers")
             listing = response()

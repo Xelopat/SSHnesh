@@ -74,13 +74,12 @@ document.addEventListener('DOMContentLoaded', () => {
   mcp.querySelector('h2').textContent = 'Доступ Codex';
   config.textContent = 'Скопировать команду';
   config.title = 'Скопировать команду подключения SSHnesh к Codex';
-  const context = document.createElement('label');
   const startup = document.createElement('label');
-  startup.className = context.className = 'mcp-option';
+  startup.className = 'mcp-option';
   const enableAtLaunch = document.createElement('input');
   enableAtLaunch.type = 'checkbox';
   enableAtLaunch.id = 'native-mcp-startup';
-  enableAtLaunch.checked = true;
+  enableAtLaunch.checked = false;
   enableAtLaunch.onchange = async () => {
     const desired = enableAtLaunch.checked;
     enableAtLaunch.disabled = true;
@@ -88,16 +87,7 @@ document.addEventListener('DOMContentLoaded', () => {
     catch (error) { enableAtLaunch.checked = !desired; window.alert(error.message); }
     finally { enableAtLaunch.disabled = false; }
   };
-  startup.append(enableAtLaunch, 'Включать MCP при запуске');
-  const allow = document.createElement('input');
-  allow.type = 'checkbox';
-  allow.id = 'allow-active-context';
-  allow.checked = true;
-  allow.onchange = async () => {
-    try { await call('activeContextEnabled', allow.checked); }
-    catch (error) { allow.checked = !allow.checked; window.alert(error.message); }
-  };
-  context.append(allow, 'Показывать Codex текущий сервер');
+  startup.append(enableAtLaunch, 'Включить MCP');
   const setup = document.createElement('details');
   setup.className = 'mcp-setup';
   const setupTitle = document.createElement('summary');
@@ -105,12 +95,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const hint = document.createElement('p');
   hint.textContent = 'Выполните команду в терминале и откройте новый чат Codex.';
   setup.append(setupTitle, hint, config);
-  mcp.querySelector('#mcp-content').replaceChildren(startup, context, setup);
+  mcp.querySelector('#mcp-content').replaceChildren(startup, setup);
   if (!api.mobileLineInput) {
     void api.state().then(state => {
       enableAtLaunch.checked = state.mcp.enabled;
-      allow.checked = state.activeContextEnabled;
-      allow.disabled = !state.mcp.enabled;
     }).catch(console.error);
   }
   mcp.querySelector('.mcp-controls').hidden = true;

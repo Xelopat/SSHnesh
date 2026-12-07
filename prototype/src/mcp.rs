@@ -22,11 +22,11 @@ const TOOLS: &[(&str, &str, &[&str], bool)] = &[
     ("active_server", "Find the server currently selected and connected in the last-used SSHnesh window. When the user refers to their open SSHnesh or current server, call this first and use the returned server id for debugging.", &[], true),
     ("service_status", "Read systemd status under a saved SSH login. If server is omitted, use the currently open server in SSHnesh.", &["server", "login", "unit"], true),
     ("read_logs", "Read the last 100 journal entries for a systemd unit under a saved SSH login. If server is omitted, use the currently open server in SSHnesh.", &["server", "login", "unit"], true),
-    ("check_site_config","Run the fixed Apache configtest on a Debian/Ubuntu SSH account. Set elevation to sudo only for a marked sudo login whose connection is approved. A sudo password prompt is not supported. SFTP-only accounts cannot run this check.", &["server","login","elevation"], true),
+    ("check_site_config","Run the fixed Apache configtest on a Debian/Ubuntu SSH account. Marked sudo accounts default to sudo. Pass elevation=none for an unprivileged check or sudo to explicitly request sudo. A sudo password prompt is not supported. SFTP-only accounts cannot run this check.", &["server","login","elevation"], true),
     ("login_identity","Show effective user and group memberships using id on a shell-capable account. Uses no sudo.", &["server","login"], true),
     ("disk_usage", "Read filesystem usage under a saved SSH login. If server is omitted, use the currently open server in SSHnesh.", &["server","login"], true),
     ("request_unlock", "Ask the user to unlock the vault in SSHnesh. Call when saved servers are hidden. Never ask for credentials in chat.", &[], false),
-    ("connect_server", "Open and retain an SSH connection in SSHnesh using a saved login. For root, request login=root; SSHnesh asks the user locally, even if root has no saved login. For deployment specify localDirectory and service; SSHnesh discovers the systemd WorkingDirectory unless remoteDirectory is explicit. Omit remoteDirectory on first connect to discover the SFTP home. For isolated accounts use paths under the returned virtual directory. Check deploy_preflight before transfer. Ordinary logins connect automatically. For sudo/root, SSHnesh can reuse approval for the same Codex chat, server, login and local folder across reconnects. Chat approval does not authenticate sudo on the server.", &["server","login","localDirectory","remoteDirectory","service"], false),
+    ("connect_server", "Open and retain an SSH connection in SSHnesh using a saved login. For root, request login=root; SSHnesh asks the user locally, even if root has no saved login. For deployment specify localDirectory and service; SSHnesh discovers the systemd WorkingDirectory unless remoteDirectory is explicit. Omit remoteDirectory on first connect to discover the SFTP home. For isolated accounts use paths under the returned virtual directory. Check deploy_preflight before transfer. Enabling MCP allows connection using any saved login, including sudo/root, without a separate connection approval. On a shell-capable account the same connection supports both files and the listed command tools. Chat approval does not authenticate sudo on the server.", &["server","login","localDirectory","remoteDirectory","service"], false),
     ("disconnect_server", "Release the MCP connection for this server and login.", &["server","login"], false),
     ("sftp_upload", "Send one local file to a new remote file over SFTP. Supply both absolute file paths. Use the approved connection directories.", &["server","login","localPath","remotePath"], false),
     ("sftp_download", "Download one regular remote file to a new local file over SFTP. Supply both absolute file paths. Use the approved connection directories.", &["server","login","localPath","remotePath"], false),
@@ -263,7 +263,7 @@ fn tool(
     if !profiles::mcp_enabled(&path).map_err(|_| "Не удалось прочитать настройки MCP.")?
     {
         return Err(
-            "MCP выключен. В SSHnesh откройте «Настройки» и включите «Включать MCP при запуске».".into(),
+            "MCP выключен. В SSHnesh откройте «Настройки» и включите «Включить MCP».".into(),
         );
     }
     if !matches!(name,"create_user"|"issue_ssh_key") {

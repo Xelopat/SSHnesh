@@ -578,16 +578,9 @@ function renderSessions() {
 
 function renderMcp() {
   if (api.prototypeMode) {
-    const enabled = state.activeContextEnabled;
-    const startup = $('native-mcp-startup');
-    if (startup) startup.checked = state.mcp.enabled;
-    const toggle = $('allow-active-context');
-    if (toggle) {
-      toggle.checked = enabled;
-      toggle.disabled = !state.mcp.enabled;
-    }
-    $('foot-mcp').textContent = !state.mcp.enabled ? 'MCP · Выключен' :
-      enabled ? 'MCP · Текущий сервер доступен' : 'MCP · Только по имени сервера';
+    const toggle = $('native-mcp-startup');
+    if (toggle) toggle.checked = state.mcp.enabled;
+    $('foot-mcp').textContent = state.mcp.enabled ? 'MCP · Включён' : 'MCP · Выключен';
     return;
   }
   const { enabled, approvalMode, shared, pending, history } = state.mcp;

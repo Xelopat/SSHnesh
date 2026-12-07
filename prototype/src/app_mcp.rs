@@ -411,7 +411,6 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
         let port = if saved.is_none() { &card["loginPort"] } else { &login["loginPort"] };
         if let Some(port)=port.as_u64() { host.port=u16::try_from(port).ok().filter(|p|*p>0).ok_or("Недопустимый порт учётки.")?; }
     }
-    let target = host.target();
     let client = req["client"]
         .as_str()
         .filter(|s| Uuid::parse_str(s).is_ok())
@@ -521,31 +520,9 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
         if let Some(unit) = &service {
             mcp::diagnostic("restart_service", &json!({"unit":unit}))?;
         }
-        let local_display = display_directory(&local);
         let infer_project = service.is_some() && args["remoteDirectory"].is_null() && remote == ".";
-        let remote_display = if infer_project {
-            "рабочая папка службы systemd"
-        } else if remote == "." {
-            "домашний каталог"
-        } else {
-            &remote
-        };
-        let service_display = service
-            .as_deref()
-            .map(|u| format!("\nПерезапуск службы: {u}"))
-            .unwrap_or_default();
-        let privileged = known_root || login["sudo"] == true;
-        let scope = json!([host.id,host.host,host.port,host.username,host.auth,host.key_id,saved,local,known_root,login["sudo"]==true]);
-        if privileged {
-        let rights = if known_root { " (root)" } else if privileged { " (sudo)" } else { "" };
-        confirm_chat_access(app,&scope,thread,format!("Подключиться к {} под именем {}{}?\nАдрес: {}:{}\nФайлы на устройстве: {}\nФайлы на сервере: {}{}",
-            host.label,host.username,rights,host.host,host.port,local_display,remote_display,service_display)).await?;
-        }
         stage("Соединение с SSH-сервером и аутентификация",30);
         let conn = connection(app, &host, server_port, saved, card["cloud"] == true).await?;
-        if !privileged && !matches!(name, "connect_server" | "deploy_preflight" | "list_remote_files" | "sftp_upload" | "sftp_download" | "update_site_file") && ssh::remote_uid(&conn).await == Some(0) {
-            confirm_chat_access(app,&json!([scope,"effective-root"]),thread,format!("Учётка {target} имеет UID 0. Разрешить подключение с правами root?")).await?;
-        }
         if infer_project {
             let located =
                 release_operation(&conn, "locate", ".", service.as_deref().unwrap(), &[]).await?;
@@ -623,14 +600,19 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
             d.mcp_connections.insert(cache_id, grant.clone());
         }
     }
+    if (known_root || login["sudo"] == true) && matches!(name,"sftp_upload"|"update_file"|"update_site_file"|"install_release"|"restart_service") {
+        let scope=json!([host.id,host.host,host.port,host.username,saved,grant.remote,grant.local,grant.service,args["unit"]]);
+        confirm_chat_access(app,&scope,thread,format!("Разрешить изменение файлов или службы под {} на {} в каталоге {}?",host.username,host.label,grant.remote)).await?;
+        enabled(app)?;
+    }
     let mut result = if name == "connect_server" {
         json!({"connected":true,"localDirectory":display_directory(&grant.local),"remoteDirectory":grant.remote,"service":grant.service})
     } else if name=="check_site_config" {
         let cmd=match args["elevation"].as_str() {
+            None if login["sudo"]==true && !known_root=>"/usr/bin/sudo -n -- /usr/sbin/apache2ctl configtest",
             None|Some("none")=>"/usr/sbin/apache2ctl configtest",
             Some("sudo") if host.username=="root"=>"/usr/sbin/apache2ctl configtest",
-            Some("sudo") if login["sudo"]==true=>"/usr/bin/sudo -n -- /usr/sbin/apache2ctl configtest",
-            Some("sudo")=>return Err("Для проверки через sudo выберите учётку с отметкой sudo и подтвердите подключение.".into()),
+            Some("sudo")=>"/usr/bin/sudo -n -- /usr/sbin/apache2ctl configtest",
             _=>return Err("elevation: none или sudo.".into()),
         };
         mcp::run(&grant.conn,cmd.to_owned(),None).await?
@@ -781,7 +763,7 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
             json!({"bytes":bytes})
         }
     } else {
-        if name == "restart_service" && grant.service.as_deref() != args["unit"].as_str() {
+        if name == "restart_service" && grant.service.is_some() && grant.service.as_deref() != args["unit"].as_str() {
             return Err("Служба не указана в разрешении на подключение. Подключитесь снова с параметром service.".into());
         }
         if name == "restart_service" {
@@ -789,7 +771,7 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
                 &grant.conn,
                 "restart",
                 &grant.remote,
-                grant.service.as_deref().unwrap(),
+                args["unit"].as_str().ok_or("Укажите службу.")?,
                 &[],
             )
             .await?
