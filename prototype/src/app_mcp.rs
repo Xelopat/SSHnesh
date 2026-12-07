@@ -153,19 +153,32 @@ pub(super) fn start(app: App) -> std::io::Result<()> {
                 let mut deadline=end;
                 let reply=loop {
                     tokio::select! {
-                        _=reader.read(&mut disconnected)=>return,
+                        _=reader.read(&mut disconnected)=>break json!({"cancelled":true}),
                         result=&mut task=>break match result {Ok(v)=>json!({"result":v}),Err(e)=>json!({"error":e})},
                         Some((msg,secs))=stages.recv()=>{
                             last=msg;
                             if req["name"]=="connect_server" {deadline=end.min(tokio::time::Instant::now()+Duration::from_secs(secs));}
                             if req["progress"]==true {
                                 let line=format!("{}\n",json!({"stage":msg}));
-                                if write.write_all(line.as_bytes()).await.is_err(){return;}
+                                if write.write_all(line.as_bytes()).await.is_err(){break json!({"cancelled":true});}
                             }
                         },
                         _=tokio::time::sleep_until(deadline)=>break json!({"error":format!("Истекло время ожидания. Этап: {last}.")}),
                     }
                 };
+                let method=req["name"].as_str().filter(|n|n.len()<=48 && n.bytes().all(|b|b.is_ascii_lowercase() || b==b'_')).unwrap_or("unknown");
+                let status=if reply.get("cancelled").is_some() {"Отменено"} else if reply.get("error").is_some() || reply["result"]["exitCode"].as_i64().is_some_and(|c|c!=0) {"Ошибка"} else {"Выполнено"};
+                let at=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                {
+                    let mut data=app.inner.lock().unwrap();
+                    let server=reply["result"]["server"].as_str().or(req["args"]["server"].as_str())
+                        .and_then(|id|Uuid::parse_str(id).ok());
+                    let user=reply["result"]["user"].as_str();
+                    data.mcp_history.push_front(json!({"at":at,"method":method,"status":status,"server":server,"user":user}));
+                    data.mcp_history.truncate(200);
+                    let _=profiles::write_json(&app.profiles_path.with_file_name("mcp-history.json"),&data.mcp_history,false);
+                }
+                app.changed();
                 let _ = write.write_all(reply.to_string().as_bytes()).await;
             });
         }
@@ -600,7 +613,7 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
             d.mcp_connections.insert(cache_id, grant.clone());
         }
     }
-    if (known_root || login["sudo"] == true) && matches!(name,"sftp_upload"|"update_file"|"update_site_file"|"install_release"|"restart_service") {
+    if (known_root || login["sudo"] == true) && matches!(name,"sftp_upload"|"update_file"|"update_site_file"|"install_release") {
         let scope=json!([host.id,host.host,host.port,host.username,saved,grant.remote,grant.local,grant.service,args["unit"]]);
         confirm_chat_access(app,&scope,thread,format!("Разрешить изменение файлов или службы под {} на {} в каталоге {}?",host.username,host.label,grant.remote)).await?;
         enabled(app)?;
@@ -615,7 +628,12 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
             Some("sudo")=>"/usr/bin/sudo -n -- /usr/sbin/apache2ctl configtest",
             _=>return Err("elevation: none или sudo.".into()),
         };
-        mcp::run(&grant.conn,cmd.to_owned(),None).await?
+        let secret=if cmd.starts_with("/usr/bin/sudo") { saved_sudo_password(app,&host,server_port,saved) } else { None };
+        if let Some(password)=secret {
+            sudo_operation(&grant.conn,&host.username,password,SudoOperation::CheckApache).await?
+        } else {
+            mcp::run(&grant.conn,cmd.to_owned(),None).await?
+        }
     } else if name == "list_remote_files" {
         project_listing(&grant, args["directory"].as_str()).await?
     } else if name=="deploy_preflight" && grant.service.is_none() {
@@ -767,14 +785,15 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
             return Err("Служба не указана в разрешении на подключение. Подключитесь снова с параметром service.".into());
         }
         if name == "restart_service" {
-            release_operation(
-                &grant.conn,
-                "restart",
-                &grant.remote,
-                args["unit"].as_str().ok_or("Укажите службу.")?,
-                &[],
-            )
-            .await?
+            let unit=args["unit"].as_str().ok_or("Укажите службу.")?;
+            let password=if !known_root && login["sudo"]==true {saved_sudo_password(app,&host,server_port,saved)} else {None};
+            if let Some(password)=password {
+                let reply=sudo_operation(&grant.conn,&host.username,password,SudoOperation::Restart(unit)).await?;
+                if reply["exitCode"]!=0 {return Err("Сервер отклонил перезапуск службы через sudo.".into());}
+                release_operation(&grant.conn,"verify_restart",&grant.remote,unit,&[]).await?
+            } else {
+                release_operation(&grant.conn,"restart",&grant.remote,unit,&[]).await?
+            }
         } else {
             mcp::run(&grant.conn, command, None).await?
         }
@@ -782,6 +801,62 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
     result["server"] = card["id"].clone();
     result["user"] = json!(host.username);
     Ok(result)
+}
+
+fn saved_sudo_password(app:&App,host:&Host,server_port:u16,saved:Option<&str>)->Option<Zeroizing<String>> {
+    if host.auth!="password" {return None;}
+    let data=app.inner.lock().unwrap();
+    let vault=data.cloud.as_ref()?;
+    let entry=match saved {
+        Some(id)=>vault.saved_entry(&host.id,&host.host,server_port,id).ok(),
+        None=>vault.entry(&host.id),
+    }?;
+    if entry.host!=host.host || entry.username!=host.username ||
+        entry.login_port.map_or(entry.port,|p|p.get())!=host.port {return None;}
+    vault.password(&entry).ok()
+}
+
+enum SudoOperation<'a> { CheckApache, Restart(&'a str) }
+
+// A password may only answer sudo's named-account challenge for one of these specific operations.
+async fn sudo_operation(conn:&Connection,user:&str,password:Zeroizing<String>,operation:SudoOperation<'_>)->Result<Value,String>{
+    use russh::ChannelMsg;
+    if password.contains(['\n','\r','\0']) {return Err("Пароль нельзя передать через строку ввода sudo.".into());}
+    let mut channel=conn.channel_open_session().await.map_err(|e|e.to_string())?;
+    let command=match operation {
+        SudoOperation::CheckApache=>"/usr/sbin/apache2ctl configtest".to_owned(),
+        SudoOperation::Restart(unit)=>{
+            mcp::diagnostic("restart_service",&json!({"unit":unit}))?;
+            format!("/usr/bin/systemctl restart {unit}")
+        }
+    };
+    channel.exec(true,format!("/usr/bin/sudo -S -p '[SSHnesh:%p]' -- {command}")).await.map_err(|e|e.to_string())?;
+    
+    let mut response=Vec::new();
+    let mut sent=false;
+    while let Some(message)=channel.wait().await {
+        match message {
+            ChannelMsg::ExtendedData{data,..} if !sent=>{
+                if response.len()+data.len()>8192 {return Err("Неожиданный ответ sudo.".into());}
+                response.extend_from_slice(&data);
+                let text=String::from_utf8_lossy(&response);
+                if let Some((_,challenge))=text.split_once("[SSHnesh:") {
+                    if let Some((account,_))=challenge.split_once(']') {
+                        if account!=user{return Err("sudo запрашивает пароль другой учётной записи.".into());}
+                        let mut line=Zeroizing::new(password.as_bytes().to_vec());
+                        line.push(b'\n');
+                        channel.data(line.as_slice()).await.map_err(|e|e.to_string())?;
+                        channel.eof().await.map_err(|e|e.to_string())?;
+                        sent=true;
+                    }
+                }
+            }
+            ChannelMsg::ExitStatus{exit_status}=>return Ok(json!({"exitCode":exit_status,"stdout":"","stderr":if exit_status==0 {""} else {"Операция с sudo не выполнена."}})),
+            ChannelMsg::Failure=>return Err("Сервер отклонил операцию sudo.".into()),
+            _=>{}
+        }
+    }
+    Err("Соединение закрыто до получения результата sudo.".into())
 }
 
 async fn connection(

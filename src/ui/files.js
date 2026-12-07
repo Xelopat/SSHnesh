@@ -1,3 +1,4 @@
+import { glyph } from './glyph.js';
 export function setupFiles({ api, $, el, button, endpoint }) {
   let scope, binding, drag, busy = false, options = [];
   let locationKey='';
@@ -53,8 +54,7 @@ export function setupFiles({ api, $, el, button, endpoint }) {
         $('local-up').disabled = !result.dir;
       } else panel.input.value = result.dir;
       panel.status.textContent = result.truncated ? 'Показаны первые 5000 записей.' : result.entries.length ? '' : 'Каталог пуст.';
-      const ordered = result.entries.sort((a, b) =>
-        Number(b.kind === 'dir') - Number(a.kind === 'dir') || a.name.localeCompare(b.name));
+      const ordered = sorted(result.entries);
       const fragment = document.createDocumentFragment();
       for (const entry of ordered) fragment.append(fileRow(panel, entry));
       panel.rows.append(fragment);
@@ -71,14 +71,48 @@ export function setupFiles({ api, $, el, button, endpoint }) {
     return error.message.replace(/^Error invoking remote method '[^']+': Error: /, '');
   }
 
-  function fileRow(panel, entry) {
+  function sorted(entries) {
+    return entries.sort((a,b)=>Number(b.kind==='dir')-Number(a.kind==='dir') || a.name.localeCompare(b.name));
+  }
+  function fileRow(panel, entry, parent=panel.dir, depth=0) {
     const row = el('tr');
     const name = el('td');
     const actions = el('td');
     const display = nameSafe(entry.name);
-    const file = join(panel.dir, entry.name);
+    const file = join(parent, entry.name);
+    row.dataset.depth=depth;
+    name.style.paddingInlineStart=(8+Math.min(depth,16)*16)+'px';
     if (entry.kind === 'dir') {
-      name.append(button('▸ ' + display, () => load(panel, file), 'file-folder'));
+      let revision=0;
+      const folder=button('',async()=>{
+        const serial=++revision;
+        const opening=folder.getAttribute('aria-expanded')!=='true';
+        folder.setAttribute('aria-expanded',String(opening));
+        folder.replaceChildren(glyph(opening?'folder-open':'folder'));
+        if(!opening){
+          while(row.nextElementSibling && Number(row.nextElementSibling.dataset.depth)>depth)row.nextElementSibling.remove();
+          return;
+        }
+        try {
+          const listing=panel.isLocal?await api.listLocal(scope,file):await api.listFiles(binding.id,binding.generation,file);
+          if(!row.isConnected || serial!==revision)return;
+          const children=document.createDocumentFragment();
+          for(const child of sorted(listing.entries))children.append(fileRow(panel,child,listing.dir,depth+1));
+          if(!listing.entries.length || listing.truncated){
+            const note=el('tr');note.dataset.depth=depth+1;
+            const cell=el('td',listing.truncated?'Показаны первые 5000 записей.':'Каталог пуст.','muted');
+            cell.colSpan=panel.isLocal?2:3;cell.style.paddingInlineStart=(24+Math.min(depth,16)*16)+'px';
+            note.append(cell);children.append(note);
+          }
+          row.after(children);
+        } catch(error) {
+          if(!row.isConnected || serial!==revision)return;
+          folder.setAttribute('aria-expanded','false');folder.replaceChildren(glyph('folder'));
+          panel.status.textContent=message(error);
+        }
+      },'folder-toggle','Содержимое папки '+display);
+      folder.setAttribute('aria-expanded','false');folder.append(glyph('folder'));
+      name.append(folder,button(display,()=>load(panel,file),'file-folder','Перейти в '+display));
     } else {
       name.textContent = display + (entry.kind === 'link' ? ' ↗' : '');
     }

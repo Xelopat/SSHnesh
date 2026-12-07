@@ -55,7 +55,11 @@ pub(crate) struct Vault {
 }
 
 #[derive(Deserialize,Serialize)]
-pub(crate) struct Group { id:String, label:String, members:Vec<String> }
+pub(crate) struct Group { id:String, label:String, members:Vec<String>,
+    #[serde(default,rename="formerNames")] former_names:Vec<String>,
+    #[serde(default)] icon:Option<String>,
+    #[serde(default)] position:Option<u16>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -346,6 +350,18 @@ fn open_with(data: &Snapshot, unlock: &Unlock) -> Result<Value, String> {
         )
         .map_err(|_| "Не удалось открыть хранилище. Проверьте мастер-пароль.")?;
     serde_json::from_slice(plain).map_err(|_| "Некорректные данные хранилища.".into())
+}
+
+fn group_index(groups:&mut Vec<Value>, label:&str, members:&Value)->Result<usize,String> {
+    if !valid_text(label,120){return Err("Введите название группы.".into());}
+    if let Some(i)=groups.iter().position(|g|g["label"]==label){return Ok(i);}
+    let members:Vec<String>=serde_json::from_value(members.clone()).map_err(|_|"Некорректный состав группы.")?;
+    use sha2::{Digest,Sha256};
+    let digest=Sha256::digest(label.as_bytes());
+    let mut id=uuid::Uuid::from_slice(&digest[..16]).unwrap().to_string();
+    if groups.iter().any(|g|g["id"]==id){id=uuid::Uuid::new_v4().to_string();}
+    groups.push(json!({"id":id,"label":label,"members":members}));
+    Ok(groups.len()-1)
 }
 
 fn validate(raw: &Value) -> Result<Vault, String> {
@@ -644,7 +660,7 @@ pub(crate) async fn load(
         let prior_owner = read_file::<String>(&marker, 128)?;
         let draft_subject = "0000000000000000";
         let subject = owner.or(prior_owner.clone()).or_else(|| legacy.as_ref().map(|s|s.subject.clone()))
-            .or_else(|| matches!(action,"generateKey" | "importKey" | "saveGroup" | "saveLogin").then(||draft_subject.to_owned()))
+            .or_else(|| matches!(action,"generateKey" | "importKey" | "reorderGroups" | "addGroupMember" | "saveGroup" | "saveLogin").then(||draft_subject.to_owned()))
             .ok_or("На устройстве нет сохранённого хранилища.")?;
         decode_hex::<8>(&subject)?;
         let path = app.profiles_path.with_file_name(format!("vault-{subject}.json"));
@@ -768,17 +784,49 @@ pub(crate) async fn load(
             base = remote;
         } else {
             match action {
+                "reorderGroups" | "addGroupMember" => {
+                    if working.get("groups").is_none(){working["groups"]=json!([]);}
+                    let groups=working["groups"].as_array_mut().ok_or("Некорректные группы.")?;
+                    if action=="reorderGroups" {
+                        let order=edit["groups"].as_array().filter(|a|a.len()<=256).ok_or("Некорректный порядок групп.")?;
+                        for (position,item) in order.iter().enumerate(){
+                            let i=group_index(groups,item["label"].as_str().ok_or("Не выбрана группа.")?,&item["members"])?;
+                            groups[i]["position"]=json!(position+1);
+                        }
+                    } else {
+                        let i=group_index(groups,edit["label"].as_str().ok_or("Не выбрана группа.")?,&edit["members"])?;
+                        let members=groups[i]["members"].as_array_mut().ok_or("Некорректный состав группы.")?;
+                        let id=&edit["server"];
+                        if !members.contains(id){members.push(id.clone());}
+                    }
+                }
                 "saveGroup" => {
                     let label=edit["label"].as_str().map(str::trim).filter(|s|valid_text(s,120)).ok_or("Введите название группы.")?;
                     let members:Vec<String>=serde_json::from_value(edit["members"].clone()).map_err(|_|"Выберите серверы.")?;
                     if working.get("groups").is_none(){working["groups"]=json!([]);}
                     let groups=working["groups"].as_array_mut().ok_or("Некорректные группы.")?;
-                    let existing=groups.iter().position(|g|g["id"]==edit["groupId"] || g["label"]==label);
-                    if let Some(i)=existing {groups[i]["members"]=json!(members);} else {
-                        use sha2::{Digest,Sha256};
-                        let digest=Sha256::digest(label.as_bytes());
-                        let id=uuid::Uuid::from_slice(&digest[..16]).unwrap().to_string();
-                        groups.push(json!({"id":id,"label":label,"members":members}));
+                    let original=edit["original"].as_str().unwrap_or(label);
+                    if original!=label && groups.iter().any(|g|g["label"]==label){return Err("Такая группа уже есть.".into());}
+                    let i=if let Some(id)=edit["groupId"].as_str(){
+                        groups.iter().position(|g|g["id"]==id && g["label"]==original).ok_or("Группа изменилась. Откройте её заново.")?
+                    } else {group_index(groups,original,&edit["members"])?};
+                    let group=&mut groups[i];
+                    group["members"]=json!(members);
+                    if original!=label {
+                        let mut names:Vec<String>=serde_json::from_value(group["formerNames"].clone()).unwrap_or_default();
+                        names.retain(|n|n!=label);
+                        if !names.iter().any(|n|n==original){names.push(original.to_owned());}
+                        group["formerNames"]=json!(names);
+                        group["label"]=json!(label);
+                    }
+                    if let Some(icon)=edit["icon"].as_str() {
+                        if icon.len()>32 || !icon.bytes().all(|c|c.is_ascii_lowercase() || c==b'-' || c.is_ascii_digit()){return Err("Некорректный значок.".into());}
+                        group["icon"]=json!(icon);
+                    }
+                    if edit.get("position")==Some(&Value::Null){group.as_object_mut().unwrap().remove("position");}
+                    if let Some(position)=edit["position"].as_u64(){
+                        if !(1..=9999).contains(&position){return Err("Порядок должен быть от 1 до 9999.".into());}
+                        group["position"]=json!(position);
                     }
                 }
                 "saveLogin" => {

@@ -258,6 +258,8 @@ const api = {
     document.body.append(dialog);
     dialog.showModal();
   },
+  reorderGroups: groups=>vaultEdit("reorderGroups",{groups}),
+  addGroupMember: values=>vaultEdit("addGroupMember",values),
   saveGroup: values=>vaultEdit("saveGroup",values),
   async editVaultLogin(host, login) {
     const server=host;

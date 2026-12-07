@@ -143,6 +143,10 @@ def health(unit, restart):
     result = run(restart)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "Служба отклонила перезапуск.")
+    verify_health(unit)
+
+
+def verify_health(unit):
     invocation = None
     for sample in range(4):
         if sample:
@@ -244,6 +248,9 @@ def main(args):
         if working == "/" or not Path(working).is_absolute():
             raise ValueError("Служба не задаёт рабочую папку. Укажите remoteDirectory.")
         return {"workingDirectory": str(Path(working).resolve(strict=True))}
+    if action == "verify_restart":
+        verify_health(unit)
+        return {"service":unit,"state":"active"}
     root = Path(directory).resolve(strict=True)
     check, restart = preflight(root, unit)
     if action == "preflight":

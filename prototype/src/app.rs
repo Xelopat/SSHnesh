@@ -67,6 +67,7 @@ pub(crate) struct Session {
 
 #[derive(Default)]
 pub(crate) struct Inner {
+    mcp_history: std::collections::VecDeque<Value>,
     hosts: Vec<Host>,
     passwords: HashMap<String, Zeroizing<String>>,
     host_keys: HashMap<(String, u16), String>,
@@ -247,7 +248,7 @@ impl App {
         #[cfg(mobile)]
         let mcp_enabled = false;
         let (mcp, clients) = (
-            json!({"enabled":mcp_enabled,"approvalMode":"manual","pending":[],"history":[]}),
+            json!({"enabled":mcp_enabled,"approvalMode":"manual","pending":[],"history":data.mcp_history}),
             0,
         );
         #[cfg(not(mobile))]
@@ -1270,6 +1271,9 @@ pub(crate) fn run() {
             {
                 crate::active::prune(&path);
                 inner.mcp_enabled = profiles::mcp_enabled(&path).unwrap_or(false);
+                inner.mcp_history=std::fs::File::open(path.with_file_name("mcp-history.json")).ok()
+                    .and_then(|f|serde_json::from_reader(f).ok()).unwrap_or_default();
+                inner.mcp_history.truncate(200);
                 inner.active = Some(crate::active::Window::new(&path));
             }
             for p in profiles::read(&path).map_err(std::io::Error::other)? {

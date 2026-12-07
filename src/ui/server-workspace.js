@@ -1,3 +1,4 @@
+import { glyph } from './glyph.js';
 const distroIcons = {ubuntu:'ubuntu', debian:'debian', fedora:'fedora', arch:'archlinux',
   'opensuse-leap':'opensuse', 'opensuse-tumbleweed':'opensuse', rocky:'rockylinux'};
 
@@ -35,16 +36,85 @@ export function serverWorkspace({api, el, button, edit, connectHost, groupsClose
     img.alt=''; img.src='/systems/'+(Object.hasOwn(distroIcons,system.id)?distroIcons[system.id]:'linux')+'.svg';
     return img;
   }
+  let drag, suppressClick=false, saving=false;
+  const list=byId('hosts');
+  const feedback=el('p',undefined,'tree-feedback');feedback.setAttribute('role','status');tree.append(feedback);
+  function clearMarker(){list.querySelector('[data-drop]')?.removeAttribute('data-drop');}
+  function targetAt(event){
+    clearMarker();
+    const group=document.elementFromPoint(event.clientX,event.clientY)?.closest('.machine-group');
+    if(!group || !list.contains(group) || (drag.group===group.dataset.group && !drag.server))return;
+    const rect=group.querySelector('summary').getBoundingClientRect();
+    group.dataset.drop=drag.server?'member':event.clientY<rect.top+rect.height/2?'before':'after';
+    return group;
+  }
+  list.addEventListener('pointerdown',event=>{
+    if(saving || !event.isPrimary || event.button!==0 || event.target.closest('.group-edit'))return;
+    const row=event.target.closest('.machine-link, .machine-group > summary');
+    if(!row || (event.pointerType==='touch' && !event.target.closest('.ui-glyph,.machine-os-icon,.machine-glyph')))return;
+    drag={id:event.pointerId,x:event.clientX,y:event.clientY,group:row.closest('.machine-group').dataset.group,server:row.dataset.serverId};
+  });
+  list.addEventListener('dragstart',e=>e.preventDefault());
+  window.addEventListener('pointermove',event=>{
+    if(!drag || event.pointerId!==drag.id)return;
+    if(!drag.active && Math.hypot(event.clientX-drag.x,event.clientY-drag.y)<6)return;
+    if(!drag.active){drag.active=true;list.setPointerCapture(event.pointerId);list.classList.add('tree-dragging');}
+    const bounds=tree.getBoundingClientRect();
+    if(event.clientY<bounds.top+36)tree.scrollTop-=16;
+    if(event.clientY>bounds.bottom-36)tree.scrollTop+=16;
+    targetAt(event);
+  });
+  function endDrag(event){
+    if(!drag || drag.id!==event.pointerId)return;
+    const source=drag;
+    const dest=source.active && event.type==='pointerup' && targetAt(event);
+    const placement=dest?.dataset?.drop;
+    drag=null;clearMarker();list.classList.remove('tree-dragging');
+    if(list.hasPointerCapture(event.pointerId))list.releasePointerCapture(event.pointerId);
+    if(!source.active)return;
+    suppressClick=true;setTimeout(()=>{suppressClick=false;},0);
+    if(dest)void applyDrop(source,dest.dataset.group,placement);
+  }
+  window.addEventListener('pointerup',endDrag);
+  window.addEventListener('pointercancel',endDrag);
+  list.addEventListener('click',e=>{if(suppressClick){e.preventDefault();e.stopImmediatePropagation();}},true);
+  let groupRows=[];
+  async function applyDrop(source,target,placement){
+    if(saving)return;
+    const dest=groupRows.find(g=>g.label===target);
+    if(!dest)return;
+    saving=true;feedback.textContent='';
+    try {
+      if(source.server){
+        if(!dest.members.includes(source.server))await api.addGroupMember({...dest,server:source.server});
+      }else{
+        const moving=groupRows.find(g=>g.label===source.group);
+        if(!moving)return;
+        const order=groupRows.filter(g=>g!==moving);
+        order.splice(order.indexOf(dest)+(placement==='after'?1:0),0,moving);
+        if(order.some((g,i)=>g!==groupRows[i]))await api.reorderGroups(order);
+      }
+    } catch(error){feedback.textContent=error.message;}finally{saving=false;}
+  }
   function display(state) {
     lastState=state;
     const query=byId('search').value.trim().toLowerCase();
     const catalog=new Map((state.groups || []).map(g=>[g.label,new Set(g.members)]));
+    const formerNames=new Set((state.groups || []).flatMap(g=>g.formerNames || []));
     const names=h=>{
       const labels=[...catalog].filter(([,ids])=>ids.has(h.id)).map(([label])=>label);
       const old=h.group || 'Мои серверы';
-      if(!catalog.has(old))labels.push(old);
+      if(!catalog.has(old) && !formerNames.has(old))labels.push(old);
       return labels.length?labels:['Без группы'];
     };
+    const full=new Map([...catalog].map(([label,ids])=>[label,new Set(ids)]));
+    for(const h of state.hosts)for(const label of names(h)){
+      if(!full.has(label))full.set(label,new Set());
+      full.get(label).add(h.id);
+    }
+    const meta=new Map((state.groups || []).map(g=>[g.label,g]));
+    const position=name=>meta.get(name)?.position ?? Infinity;
+    groupRows=[...full].sort(([a],[b])=>position(a)-position(b)).map(([label,ids])=>({label,members:[...ids]}));
     const hosts=state.hosts.filter(h=>[...names(h),h.label,h.host,h.username].some(v=>v?.toLowerCase().includes(query)));
     const groups=new Map([...catalog.keys()].filter(n=>!query||n.toLowerCase().includes(query)).map(n=>[n,[]]));
     for(const h of hosts)for(const n of names(h)){if(!groups.has(n))groups.set(n,[]);groups.get(n).push(h);}
@@ -54,12 +124,14 @@ export function serverWorkspace({api, el, button, edit, connectHost, groupsClose
     if(treeSignature!==nextTree) {
       treeSignature=nextTree;
       const items=[];
-      for(const [group,members] of groups) {
+      for(const [group,members] of [...groups].sort(([a],[b])=>position(a)-position(b))) {
         const details=el('details',undefined,'machine-group');
+        details.dataset.group=group;
         details.open=!!query || !groupsClosed.has(group);
         details.ontoggle=()=>{if(query || !details.isConnected)return; if(details.open)groupsClosed.delete(group);else groupsClosed.add(group);};
-        const title=el('summary',group);
-        const editGroup=button('✎',e=>{e.preventDefault();e.stopPropagation();api.editGroup(group,state.hosts.filter(h=>names(h).includes(group)).map(h=>h.id));},'group-edit','Изменить состав группы '+group);
+        const title=el('summary');
+        title.append(glyph(meta.get(group)?.icon || 'folders'),el('span',group));
+        const editGroup=button('✎',e=>{e.preventDefault();e.stopPropagation();api.editGroup(group,state.hosts.filter(h=>names(h).includes(group)).map(h=>h.id));},'group-edit','Изменить группу '+group);
         title.append(pencil(editGroup));details.append(title);
         for(const h of members) {
           const node=button(h.label,()=>{
@@ -127,6 +199,7 @@ export function serverWorkspace({api, el, button, edit, connectHost, groupsClose
     }).catch(error=>{if(generation===revision)list.append(el('p',error.message,'error'));});
   }
   window.addEventListener('server-logins-updated',()=>{paneSignature=null;if(lastState)display(lastState);});
+  display.groupLabels=()=>groupRows.map(g=>g.label);
   display.selection=()=>({hostId:current,role:chosen});
   return display;
 }

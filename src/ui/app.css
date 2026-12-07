@@ -151,3 +151,22 @@ form label { display:grid; gap:5px; color:#cbd7e3; font-size:13px; }
 .file-empty { display:grid; place-items:center; text-align:center; padding:14px; font-size:13px; color:var(--muted); }
 .file-transfer-status { padding:7px 11px; border-top:1px solid var(--line); color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
 .files .error { color:var(--red); }
+.ui-glyph { width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex:none }
+summary {list-style:none}
+summary::-webkit-details-marker {display:none}
+.machine-group > summary {display:flex;align-items:center;gap:8px}
+.machine-group > summary > .ui-glyph,.folder-toggle {color:#81b8cc}
+.machine-group[open] > summary > .ui-glyph {color:#88dac4}
+.machine-group > summary .group-edit {margin-inline-start:auto}
+.group-icons {display:grid;grid-template-columns:repeat(auto-fit,minmax(38px,1fr));gap:5px}
+.group-icons .icon-choice,.folder-toggle {padding:5px;line-height:1}
+.icon-choice[aria-pressed=true] {outline:2px solid #68cbb8}
+.folder-toggle {border:0;background:transparent;margin-inline-end:3px}
+.folder-toggle:hover,.folder-toggle:focus-visible {background:var(--panel)}
+.mcp-log-entry {display:flex;flex-wrap:wrap;gap:12px;padding:8px;border-bottom:1px solid var(--border)}
+.machine-group > summary .ui-glyph,.machine-link > .machine-os-icon,.machine-link > .machine-glyph {cursor:grab;touch-action:none}
+.machine-group > summary,.machine-link,.tree-dragging {user-select:none}
+.machine-group[data-drop=before] {box-shadow:0 -2px #79d6c3}
+.machine-group[data-drop=after] {box-shadow:0 2px #79d6c3}
+.machine-group[data-drop=member] > summary {background:#214639;border-radius:6px}
+.tree-feedback:empty {display:none}

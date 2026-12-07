@@ -1,3 +1,4 @@
+import { glyph, groupIcons } from './glyph.js';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -377,20 +378,34 @@ if(api.prototypeMode) {
     const dialog=document.createElement('dialog');
     dialog.innerHTML='<form><h2></h2><label>Название группы<input name="group" required maxlength="48"></label><fieldset><legend>Серверы</legend></fieldset><p role="alert" class="error"></p><div class="actions"><button type="button">Отмена</button><button class="primary">Сохранить</button></div></form>';
     const form=dialog.querySelector('form');
-    form.querySelector('h2').textContent=group?'Состав группы':'Создать группу';
+    form.querySelector('h2').textContent=group?'Изменить группу':'Создать группу';
     form.elements.group.value=group || '';
-    form.elements.group.readOnly=!!group;
+    const settings=(state.groups || []).find(g=>g.label===group);
+    const palette=el('fieldset',undefined,'group-icons');palette.append(el('legend','Значок группы'));
+    const captions=['Папка','Открытая папка','Группа папок','Сервер','База данных','Облако','Сеть','Веб','Код','Терминал','Диск','Архив','Контейнеры','Слои','Защита','Замок','Ключ','Дом','Офис','Процессы'];
+    let icon=settings?.icon || 'folders';
+    for(const [index,id] of groupIcons.entries()){
+      const choice=button('',()=>{
+        icon=id;for(const b of palette.querySelectorAll('button'))b.setAttribute('aria-pressed',String(b===choice));
+      },'icon-choice',captions[index]);
+      choice.setAttribute('aria-pressed',String(id===icon));choice.append(glyph(id));palette.append(choice);
+    }
+    const membersField=form.querySelector('fieldset');membersField.before(palette);
     for(const h of state.hosts){
       const label=el('label',undefined,'check-field'),box=el('input');box.type='checkbox';box.value=h.id;
-      box.checked=members?.includes(h.id) || false;label.append(box,h.label);form.querySelector('fieldset').append(label);
+      box.checked=members?.includes(h.id) || false;label.append(box,h.label);membersField.append(label);
     }
-    form.querySelector('button').onclick=()=>dialog.close();
+    form.querySelector('.actions button').onclick=()=>dialog.close();
     form.onsubmit=async e=>{
       e.preventDefault();
       const label=form.elements.group.value.trim();
       try{
-        if(!group && ([...(state.groups || []).map(g=>g.label),...state.hosts.map(h=>h.group)].includes(label)))throw Error('Такая группа уже есть.');
-        await api.saveGroup({label,members:[...form.querySelectorAll('input:checked')].map(b=>b.value)});
+        if(label!==group && workspace?.groupLabels().includes(label))throw Error('Такая группа уже есть.');
+        const boxes=[...membersField.querySelectorAll('input')];
+        const shown=new Set(boxes.map(box=>box.value));
+        const retained=(settings?.members || []).filter(id=>!shown.has(id));
+        await api.saveGroup({label,icon,original:group,groupId:settings?.id,
+          members:[...retained,...boxes.filter(box=>box.checked).map(box=>box.value)]});
         groupsClosed.delete(label);dialog.close();
       }catch(err){form.querySelector('[role=alert]').textContent=err.message;}
     };
@@ -578,6 +593,14 @@ function renderSessions() {
 
 function renderMcp() {
   if (api.prototypeMode) {
+    const history=state.mcp.history || [];
+    $('home-history').replaceChildren(...(history.length?history.map(item=>{
+      const row=el('div',undefined,'mcp-log-entry');
+      row.append(el('time',new Date(item.at).toLocaleString('ru-RU')),el('strong',mcpLabels[item.method] || item.method),el('span',item.status,item.status==='Ошибка'?'warn':'muted'));
+      const host=state.hosts.find(h=>h.id===item.server);
+      if(host)row.append(el('span',[item.user,host.label].filter(Boolean).join(' · '),'muted'));
+      return row;
+    }):[el('p','Записей пока нет. Здесь появятся выполненные запросы MCP.','muted')]));
     const toggle = $('native-mcp-startup');
     if (toggle) toggle.checked = state.mcp.enabled;
     $('foot-mcp').textContent = state.mcp.enabled ? 'MCP · Включён' : 'MCP · Выключен';
@@ -656,6 +679,13 @@ $('mcp-chat-approval').onchange = safe(async event => {
   finally { $('mcp-chat-approval').checked = state.mcp.chatApproval; }
 });
 
+const mcpLabels={
+  active_server:'Текущий сервер',list_servers:'Список серверов',connect_server:'Подключение',disconnect_server:'Отключение',
+  list_remote_files:'Просмотр каталога',sftp_upload:'Отправка файла',sftp_download:'Скачивание файла',
+  check_site_config:'Проверка Apache',restart_service:'Перезапуск службы',service_status:'Состояние службы',read_logs:'Чтение журнала',
+  request_unlock:'Открытие хранилища',update_file:'Обновление файла',update_site_file:'Обновление файла сайта',
+  install_release:'Установка обновления',deploy_preflight:'Проверка перед установкой',disk_usage:'Свободное место',login_identity:'Проверка учётки'
+};
 function renderHistory(historyList, history) {
   const expanded = new Set([...historyList.querySelectorAll('details[open]')].map(node => node.dataset.id));
   historyList.replaceChildren(...(history.length ? history.map(item => {

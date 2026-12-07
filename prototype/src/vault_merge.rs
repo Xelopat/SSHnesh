@@ -44,11 +44,19 @@ pub(crate) fn merge(
             let (old, left, right) = (before.get(id), here.get(id), there.get(id));
             if group=="groups" {
                 if let (Some(l),Some(r))=(left,right) {
-                    if l["item"]["label"]==r["item"]["label"] {
+                    {
                         let members=|record:Option<&Value>| record.and_then(|v|v["item"]["members"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<BTreeSet<_>>();
                         let (base,local,remote)=(members(old),members(left),members(right));
                         let all=local.union(&remote).filter(|id| !base.contains(*id) || local.contains(*id) && remote.contains(*id)).collect::<Vec<_>>();
                         let mut item=l["item"].clone();item["members"]=json!(all);
+                        for field in ["label","formerNames","icon","position"] {
+                            let prior=old.and_then(|v|v["item"].get(field));
+                            let left=l["item"].get(field);
+                            let right=r["item"].get(field);
+                            if left==prior || (left!=right && right!=prior && !choose_local(group,id)?) {
+                                if let Some(value)=right {item[field]=value.clone();} else {item.as_object_mut().unwrap().remove(field);}
+                            }
+                        }
                         merged[group].as_array_mut().unwrap().push(item);
                         continue;
                     }
@@ -84,6 +92,19 @@ pub(crate) fn merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renamed_group_keeps_remote_members_and_order() {
+        let base=json!({"hosts":[],"keys":{},"passwords":{},"groups":[{"id":"g","label":"A","members":[]}]});
+        let mut local=base.clone();
+        local["groups"][0]["label"]=json!("B");
+        local["groups"][0]["formerNames"]=json!(["A"]);
+        let mut remote=base.clone();
+        remote["groups"][0]["members"]=json!(["server"]);
+        remote["groups"][0]["position"]=json!(1);
+        let merged=merge(&base,&local,&remote,|_,_|panic!("Independent edits should merge")).unwrap();
+        assert_eq!(merged["groups"],json!([{"id":"g","label":"B","formerNames":["A"],"members":["server"],"position":1}]));
+    }
 
     #[test]
     fn independent_changes_and_delete_edit_conflict() {
