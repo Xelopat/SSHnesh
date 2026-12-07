@@ -609,6 +609,7 @@ pub(crate) async fn load(
         return Err("Подтвердите замену и задайте новый мастер-пароль от 16 символов.".into());
     }
     let sync = matches!(action, "pull" | "push" | "replace");
+    if sync { oauth::renew(app).await?; }
     let (session, owner) = {
         let mut inner = app.inner.lock().unwrap();
         if inner.cloud_loading {

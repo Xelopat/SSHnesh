@@ -40,11 +40,16 @@ struct Session {
     username: String,
     token: String,
     expires: u64,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    refresh_expires: u64,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.token.zeroize();
+        self.refresh_token.zeroize();
     }
 }
 
@@ -55,6 +60,7 @@ pub(crate) struct Auth {
     session: Option<Session>,
     exchanging: bool,
     checked_saved_login: bool,
+    renew_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     error: Option<String>,
     callback: u64,
 }
@@ -101,7 +107,7 @@ impl Auth {
     pub(crate) fn cloud_subject(&self) -> Option<&str> {
         self.session
             .as_ref()
-            .filter(|s| s.expires > now())
+            .filter(|s| s.expires.max(s.refresh_expires) > now())
             .map(|s| s.subject.as_str())
     }
 
@@ -151,7 +157,7 @@ impl Auth {
         let result = crate::device_key::access(app, &self.session_slot(), crate::device_key::Operation::Read)
             .and_then(|stored| serde_json::from_str::<Session>(&stored).map_err(|_| "Повреждена сохранённая сессия.".to_owned()));
         match result {
-            Ok(session) if session.expires > now() => self.session = Some(session),
+            Ok(session) if session.expires.max(session.refresh_expires) > now() => self.session = Some(session),
             Ok(_) => {},
             Err(error) => self.error = Some(error),
         }
@@ -159,7 +165,7 @@ impl Auth {
 
     pub(crate) fn snapshot(&self) -> Value {
         let current = now();
-        json!({"username":self.session.as_ref().filter(|s| s.expires > current).map(|s| &s.username),
+        json!({"username":self.session.as_ref().filter(|s| s.expires.max(s.refresh_expires) > current).map(|s| &s.username),
             "busy":self.exchanging || self.pending.as_ref().is_some_and(|p| p.expires > current),
             "canCancel":self.pending.as_ref().is_some_and(|p| p.expires > current),
             "error":self.error,"callback":self.callback})
@@ -268,12 +274,12 @@ pub(crate) async fn logout(app: &App) -> Result<(), String> {
         data.oauth.session.take()
     };
     app.changed();
-    let Some(session) = session.filter(|s| s.expires > now()) else {
+    let Some(session) = session.filter(|s| s.expires.max(s.refresh_expires) > now()) else {
         return Ok(());
     };
     let reply = client()?
         .delete(SESSION_ENDPOINT)
-        .bearer_auth(&session.token)
+        .bearer_auth(session.refresh_token.as_deref().unwrap_or(&session.token))
         .send()
         .await
         .map_err(|_| "Вы вышли на устройстве, но сервер не подтвердил выход.")?;
@@ -309,15 +315,53 @@ fn parse_callback(url: &Url) -> Option<(String, Zeroizing<String>)> {
 }
 
 async fn exchange(code: &str, verifier: &str) -> Result<Session, String> {
-    let mut response = client()?
+    let response = client()?
         .post(SESSION_ENDPOINT)
-        .json(&json!({"code":code,"verifier":verifier}))
+        .json(&json!({"code":code,"verifier":verifier,"remember_device":true}))
         .send()
         .await
         .map_err(|_| "Сервер входа недоступен. Попробуйте ещё раз.")?;
     if !response.status().is_success() {
         return Err("Сервер не принял код. Начните вход заново.".into());
     }
+    parse_session(response).await
+}
+
+pub(crate) async fn renew(app:&App)->Result<(),String> {
+    let lock=app.inner.lock().unwrap().oauth.renew_lock.clone();
+    let _guard=lock.lock().await;
+    let (refresh,subject)={
+        let d=app.inner.lock().unwrap();
+        let Some(s)=d.oauth.session.as_ref() else {return Ok(());};
+        if s.expires>now()+300 {return Ok(());}
+        let Some(token)=s.refresh_token.as_ref() else {return Ok(());};
+        (Zeroizing::new(token.clone()),s.subject.clone())
+    };
+    let res=client()?.post(SESSION_ENDPOINT).json(&json!({"grant_type":"refresh_token","refresh_token":refresh.as_str()}))
+        .send().await.map_err(|_|"Сервис входа временно недоступен. Повторите синхронизацию.")?;
+    let renewed=if res.status()==reqwest::StatusCode::UNAUTHORIZED {None}
+        else if res.status().is_success(){Some(parse_session(res).await?)}
+        else{return Err("Сервис не смог обновить вход. Повторите синхронизацию.".into());};
+    let mut d=app.inner.lock().unwrap();
+    let auth=&mut d.oauth;
+    if !auth.session.as_ref().is_some_and(|s|s.subject==subject && s.refresh_token.as_deref()==Some(refresh.as_str())) {return Ok(());}
+    if let Some(session)=renewed {
+        if session.subject!=subject || session.refresh_token.as_deref()!=Some(refresh.as_str()) {return Err("Некорректный ответ сервера входа.".into());}
+        let value=Zeroizing::new(serde_json::to_string(&session).map_err(|e|e.to_string())?);
+        auth.session=Some(session);
+        crate::device_key::access(app,&auth.session_slot(),crate::device_key::Operation::Store(&value))?;
+    }else{
+        auth.session=None;
+        let _=fs::remove_file(auth.file.with_file_name("saved-login.json"));
+        let _=crate::device_key::access(app,&auth.session_slot(),crate::device_key::Operation::Forget);
+        auth.error=Some("Срок входа на устройстве истёк. Войдите в аккаунт.".into());
+    }
+    drop(d);
+    app.changed();
+    Ok(())
+}
+
+async fn parse_session(mut response:reqwest::Response)->Result<Session,String>{
     let mut body = Zeroizing::new(Vec::new());
     while let Some(chunk) = response
         .chunk()
@@ -333,6 +377,7 @@ async fn exchange(code: &str, verifier: &str) -> Result<Session, String> {
         serde_json::from_slice(&body).map_err(|_| "Некорректный ответ сервера входа.")?;
     if !hex(&session.subject, 16)
         || !hex(&session.token, 64)
+        || session.refresh_token.as_ref().is_some_and(|t| !hex(t,64) || session.refresh_expires<=now())
         || session.expires <= now()
         || !(3..=32).contains(&session.username.len())
         || !session
@@ -412,7 +457,7 @@ async fn receive(app: App, url: Url) {
                 .oauth
                 .session
                 .as_ref()
-                .is_some_and(|s| s.expires <= now())
+                .is_some_and(|s| s.expires.max(s.refresh_expires) <= now())
             {
                 data.oauth.session = None;
                 drop(data);
