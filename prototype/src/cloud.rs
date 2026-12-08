@@ -1,6 +1,6 @@
 //! Android reader for the existing SSHnesh encrypted vault. The cloud snapshot
 //! is cached encrypted; SSH secrets are only used in the native process.
-use crate::{app::App, oauth, profiles};
+use crate::{app::{App, Inner}, oauth, profiles};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use serde::{Deserialize, Serialize};
@@ -617,6 +617,16 @@ pub(crate) async fn load(
     password: Zeroizing<String>,
     edit: Value,
 ) -> Result<(), String> {
+    load_checked(app, action, password, edit, |_| Ok(())).await
+}
+
+pub(super) async fn load_checked(
+    app: &App,
+    action: &str,
+    password: Zeroizing<String>,
+    edit: Value,
+    before_unlock: impl FnOnce(&Inner) -> Result<(), String>,
+) -> Result<(), String> {
     if password.len() > 1024 {
         return Err("Введите мастер-пароль.".into());
     }
@@ -630,6 +640,10 @@ pub(crate) async fn load(
         let mut inner = app.inner.lock().unwrap();
         if inner.cloud_loading {
             return Err("Дождитесь завершения операции.".into());
+        }
+        #[cfg(not(mobile))]
+        if action == "unlock" && edit["onFocus"] == true && inner.mcp_prompt_pending() {
+            return Err("Сначала ответьте на запрос MCP.".into());
         }
         let session = if sync {
             Some(inner.oauth.cloud_session()?)
@@ -724,6 +738,7 @@ pub(crate) async fn load(
             vault.unlock_key = Some((salt.clone(),unlock.derive(&decode_hex::<16>(salt)?)?));
             let mut inner = app.inner.lock().unwrap();
             if inner.oauth.cloud_subject().is_some_and(|current|current != subject) { return Err("Аккаунт изменился.".into()); }
+            before_unlock(&inner)?;
             enroll(&previous.as_ref().unwrap().working.vault.salt)?;
             inner.cloud = Some(vault);
             inner.cloud_owner = Some(subject);

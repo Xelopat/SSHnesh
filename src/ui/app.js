@@ -682,7 +682,7 @@ $('mcp-chat-approval').onchange = safe(async event => {
 const mcpLabels={
   active_server:'Текущий сервер',list_servers:'Список серверов',connect_server:'Подключение',disconnect_server:'Отключение',
   list_remote_files:'Просмотр каталога',sftp_upload:'Отправка файла',sftp_download:'Скачивание файла',
-  check_site_config:'Проверка Apache',restart_service:'Перезапуск службы',service_status:'Состояние службы',read_logs:'Чтение журнала',
+  check_site_config:'Проверка Apache',restart_service:'Перезапуск службы',service_status:'Состояние службы',read_logs:'Чтение журнала',run_script:'Запуск скрипта',
   request_unlock:'Открытие хранилища',update_file:'Обновление файла',update_site_file:'Обновление файла сайта',
   install_release:'Установка обновления',deploy_preflight:'Проверка перед установкой',disk_usage:'Свободное место',login_identity:'Проверка учётки'
 };
@@ -720,7 +720,7 @@ $('toggle-mcp').onclick = () => {
 };
 $('config').onclick = safe(async () => {
   await api.config();
-  if (api.prototypeMode) return notify('Команда скопирована. Вставьте её в PowerShell или терминал и откройте новый чат Codex.');
+  if (api.prototypeMode) return notify('Конфигурация скопирована. Добавьте её в свой MCP-клиент.');
   notify('Конфигурация с ключом сопряжения скопирована. Вставьте её в настройки локального MCP-клиента.' +
     (state.persistent ? '' : ' После перезапуска потребуется скопировать снова.'));
 });

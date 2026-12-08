@@ -87,26 +87,33 @@ pub(crate) fn desktop_file() -> Result<PathBuf, String> {
 }
 
 #[cfg(not(mobile))]
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OperationAccess { Deny, Confirm, Allow }
+
+#[cfg(not(mobile))]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct McpPreferences {
-    enabled: bool,
+pub(crate) struct McpPreferences {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub operations: std::collections::BTreeMap<String, OperationAccess>,
 }
 
 #[cfg(not(mobile))]
-pub(crate) fn mcp_enabled(profiles: &Path) -> std::io::Result<bool> {
+pub(crate) fn mcp_preferences(profiles: &Path) -> std::io::Result<McpPreferences> {
     match std::fs::read(profiles.with_file_name("mcp-preferences.json")) {
-        Ok(data) => Ok(serde_json::from_slice::<McpPreferences>(&data)?.enabled),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(data) => serde_json::from_slice(&data).map_err(std::io::Error::other),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(McpPreferences::default()),
         Err(e) => Err(e),
     }
 }
 
 #[cfg(not(mobile))]
-pub(crate) fn set_mcp_enabled(profiles: &Path, enabled: bool) -> std::io::Result<()> {
+pub(crate) fn save_mcp_preferences(profiles: &Path, preferences: &McpPreferences) -> std::io::Result<()> {
     write_json(
         &profiles.with_file_name("mcp-preferences.json"),
-        &McpPreferences { enabled },
+        preferences,
         true,
     )
 }

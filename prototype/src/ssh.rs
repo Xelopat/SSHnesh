@@ -1,13 +1,19 @@
 use russh::{client, keys::PublicKeyOrCertificate, ChannelMsg, Disconnect};
 use russh_sftp::client::SftpSession;
-use std::{sync::Arc, time::Duration};
+use std::{sync::{Arc, OnceLock}, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 pub(crate) struct VerifyKey(
-    pub Box<dyn Fn(String, String) -> oneshot::Receiver<bool> + Send + Sync>,
+    Box<dyn Fn(String, String) -> oneshot::Receiver<bool> + Send + Sync>,
+    Arc<OnceLock<String>>,
 );
 
+impl VerifyKey {
+    pub(crate) fn new(check: impl Fn(String, String) -> oneshot::Receiver<bool> + Send + Sync + 'static) -> Self {
+        Self(Box::new(check), Arc::new(OnceLock::new()))
+    }
+}
 impl client::Handler for VerifyKey {
     type Error = russh::Error;
 
@@ -16,15 +22,20 @@ impl client::Handler for VerifyKey {
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let key = key.public_key();
-        let answer = (self.0)(
-            key.fingerprint(russh::keys::HashAlg::Sha256).to_string(),
-            key.algorithm().to_string(),
-        );
-        Ok(tokio::time::timeout(Duration::from_secs(90), answer)
+        let fingerprint = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        if self.1.get().is_some_and(|verified| verified != &fingerprint) {
+            return Ok(false);
+        }
+        let answer = (self.0)(fingerprint.clone(), key.algorithm().to_string());
+        let accepted = tokio::time::timeout(Duration::from_secs(90), answer)
             .await
             .ok()
             .and_then(Result::ok)
-            .unwrap_or(false))
+            .unwrap_or(false);
+        if accepted {
+            let _ = self.1.set(fingerprint);
+        }
+        Ok(accepted)
     }
 }
 
@@ -33,7 +44,26 @@ pub(crate) enum Input {
     Resize(u32, u32),
 }
 
-pub(crate) type Connection = Arc<client::Handle<VerifyKey>>;
+pub(crate) type Connection = Arc<VerifiedConnection>;
+
+pub(crate) struct VerifiedConnection {
+    handle: client::Handle<VerifyKey>,
+    fingerprint: Arc<OnceLock<String>>,
+}
+
+impl VerifiedConnection {
+    pub(crate) fn fingerprint(&self) -> &str {
+        self.fingerprint.get().map_or("", String::as_str)
+    }
+}
+
+impl std::ops::Deref for VerifiedConnection {
+    type Target = client::Handle<VerifyKey>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
 
 pub(crate) async fn open_key(
     host: &str,
@@ -46,11 +76,11 @@ pub(crate) async fn open_key(
         "Не удалось открыть ключ SSH. В прототипе поддерживаются ключи без парольной фразы."
             .to_owned()
     })?;
-    let verifier = VerifyKey(Box::new(move |actual, _| {
+    let verifier = VerifyKey::new(move |actual, _| {
         let (tx, rx) = oneshot::channel();
         let _ = tx.send(actual == fingerprint);
         rx
-    }));
+    });
     open_private_key(host, port, user, key, verifier).await
 }
 
@@ -61,6 +91,7 @@ pub(crate) async fn open_private_key(
     key: russh::keys::PrivateKey,
     verifier: VerifyKey,
 ) -> Result<Connection, String> {
+    let fingerprint = verifier.1.clone();
     let mut conn = client::connect(Arc::new(client::Config::default()), (host, port), verifier)
         .await
         .map_err(|e| format!("Ошибка SSH (в том числе при несовпадении отпечатка): {e}"))?;
@@ -79,7 +110,7 @@ pub(crate) async fn open_private_key(
     if !result.success() {
         return Err("Сервер отклонил ключ SSH.".into());
     }
-    Ok(Arc::new(conn))
+    Ok(Arc::new(VerifiedConnection { handle: conn, fingerprint }))
 }
 
 pub(crate) async fn open_agent(host:&str,port:u16,user:&str,verifier:VerifyKey)->Result<Connection,String>{
@@ -93,11 +124,14 @@ pub(crate) async fn open_agent(host:&str,port:u16,user:&str,verifier:VerifyKey)-
         #[cfg(unix)]
         let agent=AgentClient::connect_env().await;
         let mut agent=agent.map_err(|_|"Запустите SSH-агент и добавьте в него ключ.")?;
+        let fingerprint = verifier.1.clone();
         let mut conn=client::connect(Arc::new(client::Config::default()),(host,port),verifier).await.map_err(|e|e.to_string())?;
         let hash=conn.best_supported_rsa_hash().await.map_err(|e|e.to_string())?.flatten();
         for identity in agent.request_identities().await.map_err(|e|e.to_string())? {
             if let AgentIdentity::PublicKey{key,..}=identity {
-                if conn.authenticate_publickey_with(user,key,hash,&mut agent).await.map_err(|e|e.to_string())?.success(){return Ok(Arc::new(conn));}
+                if conn.authenticate_publickey_with(user,key,hash,&mut agent).await.map_err(|e|e.to_string())?.success(){
+                    return Ok(Arc::new(VerifiedConnection { handle: conn, fingerprint }));
+                }
             }
         }
         Err("Сервер не принял ключи SSH-агента.".into())
@@ -116,6 +150,7 @@ pub(crate) async fn open(
         keepalive_max: 2,
         ..Default::default()
     };
+    let fingerprint = verifier.1.clone();
     let mut connection = client::connect(Arc::new(config), (host, port), verifier)
         .await
         .map_err(|error| format!("Ошибка SSH: {error}"))?;
@@ -126,7 +161,7 @@ pub(crate) async fn open(
     if !result.success() {
         return Err("Сервер отклонил пароль SSH.".into());
     }
-    Ok(Arc::new(connection))
+    Ok(Arc::new(VerifiedConnection { handle: connection, fingerprint }))
 }
 
 async fn check_reply(channel: &mut russh::Channel<client::Msg>) -> Result<Vec<u8>, String> {
@@ -298,11 +333,11 @@ mod tests {
             .parse()
             .unwrap();
         let expected = std::env::var("SSHNESH_FIXTURE_FINGERPRINT").unwrap();
-        let verifier = VerifyKey(Box::new(move |fingerprint, _| {
+        let verifier = VerifyKey::new(move |fingerprint, _| {
             let (tx, rx) = oneshot::channel();
             tx.send(fingerprint == expected).unwrap();
             rx
-        }));
+        });
         let connection = open(
             &host,
             port,

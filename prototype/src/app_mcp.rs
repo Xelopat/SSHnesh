@@ -1,11 +1,21 @@
 use super::*;
-use crate::{active, mcp};
+use crate::{active, mcp::{self, ApprovalChoice}, script_launch::{Script, ScriptApproval, ScriptScope}};
+use crate::profiles::OperationAccess;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-tokio::task_local! { static STAGES: mpsc::UnboundedSender<(&'static str,u64)>; }
+enum RelayEvent {
+    Stage(&'static str, u64),
+    Approval { id: Uuid, message: String, can_remember: bool, decision: oneshot::Sender<ApprovalChoice> },
+}
+
+tokio::task_local! {
+    static RELAY: mpsc::UnboundedSender<RelayEvent>;
+    static CHAT_APPROVALS: bool;
+}
+
 fn stage(message:&'static str, seconds:u64) {
-    let _=STAGES.try_with(|tx|tx.send((message,seconds)));
+    let _=RELAY.try_with(|tx|tx.send(RelayEvent::Stage(message, seconds)));
 }
 fn remote_dir(s:&str)->&str {
     if !s.is_empty() && s.bytes().all(|b|b==b'/') { "/" } else { s.trim_end_matches('/') }
@@ -23,6 +33,8 @@ pub(crate) struct Grant {
     login: String,
     port:u16,
     service: Option<String>,
+    pub(super) restart_approved: bool,
+    script_approvals: std::collections::HashSet<String>,
 }
 fn display_directory(path: &Path) -> String {
     let path = path.to_string_lossy();
@@ -42,7 +54,18 @@ async fn release_operation(
     unit: &str,
     extra: &[&str],
 ) -> Result<Value, String> {
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+    release_operation_checked(conn, action, root, unit, extra, || Ok(())).await
+}
+
+async fn release_operation_checked(
+    conn: &Connection,
+    action: &str,
+    root: &str,
+    unit: &str,
+    extra: &[&str],
+    before_exec: impl FnOnce() -> Result<(), String>,
+) -> Result<Value, String> {
+    let quote = crate::script_launch::shell_word;
     let script = include_str!("release.py").trim_start_matches('\u{feff}');
     let args = [action, root, unit]
         .into_iter()
@@ -50,10 +73,11 @@ async fn release_operation(
         .map(quote)
         .collect::<Vec<_>>()
         .join(" ");
-    let reply = mcp::run(
+    let reply = mcp::run_checked(
         conn,
         format!("/usr/bin/python3 -I -c {} {args}", quote(script)),
         None,
+        before_exec,
     )
     .await?;
     if reply["exitCode"] != 0 {
@@ -144,26 +168,54 @@ pub(super) fn start(app: App) -> std::io::Result<()> {
                         .retain(|_, g| g.client != client);
                     return;
                 }
-                let mut disconnected = [0; 1];
-                let (tx,mut stages)=mpsc::unbounded_channel();
-                let task=STAGES.scope(tx,operate(&app,&req));
+                let mut decision_frame = Vec::new();
+                let mut approval = None::<(Uuid, oneshot::Sender<ApprovalChoice>)>;
+                let (tx,mut events)=mpsc::unbounded_channel();
+                let task=RELAY.scope(tx, CHAT_APPROVALS.scope(req["chatApprovals"] == true, operate(&app,&req)));
                 tokio::pin!(task);
                 let mut last="обработка запроса";
-                let end=tokio::time::Instant::now()+Duration::from_secs(170);
+                let script = req["name"] == "run_script";
+                let end=tokio::time::Instant::now()+Duration::from_secs(if script { 600 } else { 170 });
                 let mut deadline=end;
                 let reply=loop {
                     tokio::select! {
-                        _=reader.read(&mut disconnected)=>break json!({"cancelled":true}),
+                        biased;
+                        read=reader.read_until(b'\n', &mut decision_frame)=>{
+                            let Some((id, decision)) = approval.take() else {
+                                break json!({"cancelled":true});
+                            };
+                            let answer = match read {
+                                Ok(n) if n > 0 && decision_frame.ends_with(b"\n") => serde_json::from_slice::<Value>(&decision_frame).ok(),
+                                _ => None,
+                            };
+                            decision_frame.clear();
+                            let Some(choice) = answer.filter(|v| v["approvalId"].as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(id))
+                                .and_then(|v| serde_json::from_value(v["choice"].clone()).ok().or_else(|| {
+                                    v["allowed"].as_bool().map(|allowed| if allowed { ApprovalChoice::Once } else { ApprovalChoice::Deny })
+                                })) else {
+                                break json!({"cancelled":true});
+                            };
+                            let _ = decision.send(choice);
+                        },
+                        _=tokio::time::sleep_until(deadline)=>break if script {
+                            json!({"error":format!("Истекло время ожидания. Этап: {last}. Если скрипт уже отправлен, результат неизвестен. Проверьте сервер перед повтором.")})
+                        } else { json!({"error":format!("Истекло время ожидания. Этап: {last}.")}) },
                         result=&mut task=>break match result {Ok(v)=>json!({"result":v}),Err(e)=>json!({"error":e})},
-                        Some((msg,secs))=stages.recv()=>{
+                        Some(event)=events.recv()=> match event {
+                            RelayEvent::Stage(msg, secs) => {
                             last=msg;
                             if req["name"]=="connect_server" {deadline=end.min(tokio::time::Instant::now()+Duration::from_secs(secs));}
                             if req["progress"]==true {
                                 let line=format!("{}\n",json!({"stage":msg}));
                                 if write.write_all(line.as_bytes()).await.is_err(){break json!({"cancelled":true});}
                             }
+                            },
+                            RelayEvent::Approval { id, message, can_remember, decision } => {
+                                approval = Some((id, decision));
+                                let line = format!("{}\n", json!({"approvalId":id,"message":message,"canRemember":can_remember}));
+                                if write.write_all(line.as_bytes()).await.is_err(){break json!({"cancelled":true});}
+                            }
                         },
-                        _=tokio::time::sleep_until(deadline)=>break json!({"error":format!("Истекло время ожидания. Этап: {last}.")}),
                     }
                 };
                 let method=req["name"].as_str().filter(|n|n.len()<=48 && n.bytes().all(|b|b.is_ascii_lowercase() || b==b'_')).unwrap_or("unknown");
@@ -187,8 +239,8 @@ pub(super) fn start(app: App) -> std::io::Result<()> {
 }
 
 fn enabled(app: &App) -> Result<(), String> {
-    if app.inner.lock().unwrap().mcp_enabled
-        && profiles::mcp_enabled(&app.profiles_path).ok() == Some(true)
+    if app.inner.lock().unwrap().mcp_preferences.enabled
+        && profiles::mcp_preferences(&app.profiles_path).is_ok_and(|prefs| prefs.enabled)
     {
         Ok(())
     } else {
@@ -207,9 +259,20 @@ impl Drop for Approval<'_> {
     }
 }
 async fn confirm(app: &App, message: String) -> Result<(), String> {
-    request(app, message, "approve").await
+    request(app, message, "approve", false).await.map(|_| ())
 }
-async fn request(app: &App, message: String, kind: &str) -> Result<(), String> {
+async fn request(app: &App, message: String, kind: &str, can_remember: bool) -> Result<ApprovalChoice, String> {
+    if CHAT_APPROVALS.try_with(|enabled| *enabled).unwrap_or(false) {
+        stage("Ожидается подтверждение в чате MCP", 90);
+        let (decision, reply) = oneshot::channel();
+        let event = RelayEvent::Approval { id: Uuid::new_v4(), message, can_remember, decision };
+        RELAY.with(|tx| tx.send(event)).map_err(|_| "Клиент MCP отключился.")?;
+        return match tokio::time::timeout(Duration::from_secs(90), reply).await {
+            Ok(Ok(choice)) => approval_result(app, choice, can_remember, "Запрос MCP отклонён в чате."),
+            Ok(Err(_)) => Err("Клиент MCP отключился.".into()),
+            Err(_) => Err("Время подтверждения в чате истекло.".into()),
+        };
+    }
     stage("Ожидается подтверждение в SSHnesh",90);
     let id = Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
@@ -226,14 +289,22 @@ async fn request(app: &App, message: String, kind: &str) -> Result<(), String> {
     app.handle
         .emit(
             "mcp-request",
-            json!({"id":id,"message":message,"kind":kind}),
+            json!({"id":id,"message":message,"kind":kind,"canRemember":can_remember}),
         )
         .map_err(|e| e.to_string())?;
-    if rx.await.unwrap_or(false) {
-        enabled(app)
-    } else {
-        Err("Пользователь отклонил запрос MCP.".into())
+    let decision = if kind == "script" {
+        tokio::time::timeout(Duration::from_secs(90), rx).await
+            .map_err(|_| "Время подтверждения запуска истекло.")?
+    } else { rx.await };
+    approval_result(app, decision.unwrap_or(ApprovalChoice::Deny), can_remember, "Пользователь отклонил запрос MCP.")
+}
+
+fn approval_result(app: &App, decision: ApprovalChoice, can_remember: bool, declined: &str) -> Result<ApprovalChoice, String> {
+    if decision == ApprovalChoice::Deny || (decision == ApprovalChoice::Remember && !can_remember) {
+        return Err(declined.into());
     }
+    enabled(app)?;
+    Ok(decision)
 }
 
 async fn secret(app: &App, message: String) -> Result<Zeroizing<String>, String> {
@@ -272,44 +343,71 @@ fn logins(host: &Value) -> Vec<Value> {
     list
 }
 
-async fn confirm_chat_access(app: &App, scope: &Value, thread: Option<Uuid>, message: String) -> Result<(), String> {
-    let Some(thread) = thread else { return confirm(app, message).await; };
-    let key = json!([thread.to_string(),scope]).to_string();
-    let (prompt, epoch) = {
-        let data = app.inner.lock().unwrap();
-        (data.chat_prompt.clone(), data.grant_epoch)
-    };
-    let _guard = prompt.lock().await;
+fn check_access(app: &App, name: &str, mode: OperationAccess, epoch: u64) -> Result<(), String> {
+    let data = app.inner.lock().unwrap();
+    check_access_locked(app, &data, name, mode, epoch)
+}
+
+fn check_access_locked(app: &App, data: &Inner, name: &str, mode: OperationAccess, epoch: u64) -> Result<(), String> {
+    if data.grant_epoch != epoch || !data.mcp_preferences.enabled
+        || mcp::operation_access(&app.profiles_path, name)? != mode
     {
-        let data = app.inner.lock().unwrap();
-        if data.grant_epoch != epoch || !data.mcp_enabled { return Err("Доступ MCP отозван.".into()); }
-        if data.chat_grants.contains(&key) { return Ok(()); }
+        return Err("Доступ MCP изменился во время запроса. Повторите операцию.".into());
     }
-    confirm(app,format!("{message}\nРазрешение для чата {thread} распространяется на новые подключения SSH и SFTP к этой учётке.")).await?;
-    let mut data = app.inner.lock().unwrap();
-    if data.grant_epoch != epoch || !data.mcp_enabled { return Err("Доступ MCP отозван.".into()); }
-    data.chat_grants.insert(key);
+    Ok(())
+}
+
+async fn approve_operation(
+    app: &App, name: &str, mode: OperationAccess, epoch: u64, scope: &str, args: &Value,
+) -> Result<(), String> {
+    check_access(app, name, mode, epoch)?;
+    if mode == OperationAccess::Confirm {
+        let label = mcp::operation(name).ok_or("Неизвестная операция MCP.")?.label;
+        let details = if args.as_object().is_some_and(|obj| !obj.is_empty()) {
+            format!("\nПараметры:\n{}", serde_json::to_string_pretty(args).unwrap_or_default())
+        } else { String::new() };
+        confirm(app, format!("Разрешить MCP операцию «{label}»?{scope}{details}")).await?;
+        check_access(app, name, mode, epoch)?;
+    }
     Ok(())
 }
 
 async fn operate(app: &App, req: &Value) -> Result<Value, String> {
     enabled(app)?;
     let name = req["name"].as_str().ok_or("Укажите действие.")?;
+    let mode = mcp::operation_access(&app.profiles_path, name)?;
     let args = &req["args"];
+    let script = if name == "run_script" {
+        if args["server"].as_str().is_none_or(str::is_empty) || args["login"].as_str().is_none_or(str::is_empty) {
+            return Err("Укажите сервер и сохранённую учётку для запуска.".into());
+        }
+        Some(Script::parse(args)?)
+    } else { None };
     let thread = req["thread"].as_str().and_then(|id|Uuid::parse_str(id).ok());
     stage("Подготовка сохранённой учётки",30);
     let epoch=app.inner.lock().unwrap().grant_epoch;
-    let mut state = app.snapshot();
-    if name != "disconnect_server" && state["sync"]["remembered"] == true
-        && state["sync"]["unlocked"] != true
-        && state["sync"]["busy"] != true
-    {
-        if crate::cloud::load(app, "unlock", Zeroizing::new(String::new()), json!({}))
-            .await
-            .is_ok()
-        {
-            state = app.snapshot();
+    let state = app.snapshot();
+    if name == "request_unlock" {
+        check_access(app, name, mode, epoch)?;
+        if state["sync"]["unlocked"] == true {
+            return Ok(json!({"unlocked":true}));
         }
+        if state["sync"]["cached"] != true {
+            return Err("На устройстве пока нет сохранённого хранилища.".into());
+        }
+        let master = if state["sync"]["remembered"] == true {
+            if mode == OperationAccess::Confirm {
+                confirm(app, "Открыть хранилище SSHnesh ключом этого устройства по запросу MCP?".into()).await?;
+            }
+            Zeroizing::new(String::new())
+        } else {
+            secret(app, "Мастер-пароль хранилища SSHnesh".into()).await?
+        };
+        check_access(app, name, mode, epoch)?;
+        crate::cloud::load_checked(app, "unlock", master, json!({}), |data| {
+            check_access_locked(app, data, name, mode, epoch)
+        }).await?;
+        return Ok(json!({"unlocked":true}));
     }
     let mut hosts = state["hosts"]
         .as_array()
@@ -327,15 +425,8 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
             }
         }
     }
-    if name == "request_unlock" {
-        if state["sync"]["unlocked"] != true {
-            if state["sync"]["cached"] != true {
-                return Err("На устройстве пока нет сохранённого хранилища.".into());
-            }
-            let master = secret(app, "Мастер-пароль хранилища SSHnesh".into()).await?;
-            crate::cloud::load(app, "unlock", master, json!({})).await?;
-        }
-        return Ok(json!({"unlocked":true}));
+    if matches!(name, "list_servers" | "active_server") {
+        approve_operation(app, name, mode, epoch, "", args).await?;
     }
     if name == "list_servers" {
         if hosts.is_empty() && state["sync"]["cached"] == true && state["sync"]["unlocked"] != true
@@ -441,6 +532,15 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
         login["sudo"]==true, known_root
     ])
     .to_string();
+    let target = format!("\nСервер: {}\nПодключение: {}", host.label, host.target());
+    let restart_scope = args["service"].as_str().filter(|_| name == "connect_server"
+        && mcp::operation_access(&app.profiles_path, "restart_service") == Ok(OperationAccess::Allow));
+    if matches!(name, "connect_server" | "disconnect_server") {
+        if let Some(unit) = restart_scope {
+            mcp::diagnostic("restart_service", &json!({"unit":unit}))?;
+        }
+        approve_operation(app, name, mode, epoch, &target, args).await?;
+    }
     if name == "disconnect_server" {
         let released = app
             .inner
@@ -460,7 +560,7 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
     let mut command = if transfer
         || matches!(
             name,
-            "check_site_config" | "connect_server" | "deploy_preflight" | "install_release" | "list_remote_files"
+            "check_site_config" | "connect_server" | "deploy_preflight" | "install_release" | "list_remote_files" | "run_script"
         ) {
         String::new()
     } else {
@@ -474,8 +574,13 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
         .get(&cache_id)
         .filter(|g| !g.conn.is_closed())
         .cloned();
+    if name == "restart_service" && mode == OperationAccess::Allow
+        && !cached.as_ref().is_some_and(|g| g.restart_approved && g.service.as_deref() == args["unit"].as_str())
+    {
+        return Err("Для перезапуска без подтверждения подключитесь через connect_server с параметром service и подтвердите эту службу в SSHnesh.".into());
+    }
     let reusing = cached.is_some();
-    let grant = if let Some(g) = cached {
+    let mut grant = if let Some(g) = cached {
         if args["localDirectory"]
             .as_str()
             .is_some_and(|s| Path::new(s).canonicalize().ok().as_ref() != Some(&g.local))
@@ -563,8 +668,32 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
             local,
             remote,
             service,
+            restart_approved: false,
+            script_approvals: Default::default(),
         }
     };
+    if let Some(unit) = restart_scope.filter(|_| !grant.restart_approved) {
+        confirm(app, format!("Разрешить MCP перезапуск службы?{target}\nСлужба: {unit}\nПерезапуск этой службы без дополнительных запросов до разрыва подключения.")).await?;
+        check_access(app, name, mode, epoch)?;
+        check_access(app, "restart_service", OperationAccess::Allow, epoch)?;
+        grant.restart_approved = true;
+    }
+    let reuse_scripts = name == "connect_server" && args["useSavedScripts"] == true;
+    if reuse_scripts && !known_root && login["sudo"] != true
+        && mcp::operation_access(&app.profiles_path, "run_script") == Ok(OperationAccess::Confirm)
+    {
+        let scope = saved_script_scope(&host, login["id"].as_str().unwrap_or_default(), &grant.remote, &grant.conn);
+        let rules: Vec<_> = ScriptApproval::read(&app.profiles_path).map_err(|e| e.to_string())?
+            .into_iter().filter(|rule| rule.scope == scope).collect();
+        if !rules.is_empty() {
+            let list = rules.iter().map(|rule| rule.script.display_command(&scope.directory))
+                .collect::<Vec<_>>().join("\n");
+            confirm(app, format!("Использовать сохранённые команды до отключения?{target}\n\n{list}")).await?;
+            check_access(app, name, mode, epoch)?;
+            check_access(app, "run_script", OperationAccess::Confirm, epoch)?;
+            grant.script_approvals.extend(rules.into_iter().map(|rule| rule.id));
+        }
+    }
     enabled(app)?;
     let latest = app.snapshot();
     let unchanged = latest["hosts"]
@@ -600,7 +729,7 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
         if d.mcp_connections.len() >= 16 && !d.mcp_connections.contains_key(&cache_id) {
             return Err("Закройте лишнее MCP-подключение.".into());
         }
-        if !d.mcp_enabled || epoch!=d.grant_epoch
+        if !d.mcp_preferences.enabled || epoch!=d.grant_epoch
             || (reusing
                 && !d
                     .mcp_connections
@@ -609,16 +738,25 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
         {
             return Err("Разрешение на сессию отозвано.".into());
         }
-        if !reusing {
-            d.mcp_connections.insert(cache_id, grant.clone());
+        if !reusing || restart_scope.is_some() || reuse_scripts {
+            if let Some(current) = d.mcp_connections.get(&cache_id).filter(|g| Arc::ptr_eq(&g.conn, &grant.conn)) {
+                grant.script_approvals.extend(current.script_approvals.iter().cloned());
+                grant.restart_approved |= current.restart_approved;
+            }
+            d.mcp_connections.insert(cache_id.clone(), grant.clone());
         }
     }
-    if (known_root || login["sudo"] == true) && matches!(name,"sftp_upload"|"update_file"|"update_site_file"|"install_release") {
-        let scope=json!([host.id,host.host,host.port,host.username,saved,grant.remote,grant.local,grant.service,args["unit"]]);
-        confirm_chat_access(app,&scope,thread,format!("Разрешить изменение файлов или службы под {} на {} в каталоге {}?",host.username,host.label,grant.remote)).await?;
-        enabled(app)?;
+    if !matches!(name, "connect_server" | "run_script") {
+        let mut scope = target;
+        if matches!(name,"sftp_upload"|"sftp_download"|"update_file"|"update_site_file"|"install_release"|"deploy_preflight"|"list_remote_files") {
+            scope.push_str(&format!("\nКаталог на сервере: {}",grant.remote));
+            if let Some(service) = &grant.service { scope.push_str(&format!("\nСлужба: {service}")); }
+        }
+        approve_operation(app, name, mode, epoch, &scope, args).await?;
     }
-    let mut result = if name == "connect_server" {
+    let mut result = if let Some((script, request_id)) = script {
+            run_script(app, &grant, &cache_id, epoch, &host, login, script, request_id, mode).await?
+    } else if name == "connect_server" {
         json!({"connected":true,"localDirectory":display_directory(&grant.local),"remoteDirectory":grant.remote,"service":grant.service})
     } else if name=="check_site_config" {
         let cmd=match args["elevation"].as_str() {
@@ -630,7 +768,7 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
         };
         let secret=if cmd.starts_with("/usr/bin/sudo") { saved_sudo_password(app,&host,server_port,saved) } else { None };
         if let Some(password)=secret {
-            sudo_operation(&grant.conn,&host.username,password,SudoOperation::CheckApache).await?
+            sudo_operation(&grant.conn,&host.username,password,SudoOperation::CheckApache,|| Ok(())).await?
         } else {
             mcp::run(&grant.conn,cmd.to_owned(),None).await?
         }
@@ -786,13 +924,25 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
         }
         if name == "restart_service" {
             let unit=args["unit"].as_str().ok_or("Укажите службу.")?;
+            let before_restart = || {
+                let data = app.inner.lock().unwrap();
+                check_access_locked(app, &data, name, mode, epoch)?;
+                let current = data.mcp_connections.get(&cache_id).is_some_and(|g| {
+                    Arc::ptr_eq(&g.conn, &grant.conn) && !g.conn.is_closed()
+                        && (mode != OperationAccess::Allow || (g.restart_approved && g.service.as_deref() == Some(unit)))
+                });
+                if !current {
+                    return Err("Подключение изменилось или разрешение на перезапуск отозвано.".into());
+                }
+                Ok(())
+            };
             let password=if !known_root && login["sudo"]==true {saved_sudo_password(app,&host,server_port,saved)} else {None};
             if let Some(password)=password {
-                let reply=sudo_operation(&grant.conn,&host.username,password,SudoOperation::Restart(unit)).await?;
+                let reply=sudo_operation(&grant.conn,&host.username,password,SudoOperation::Restart(unit),before_restart).await?;
                 if reply["exitCode"]!=0 {return Err("Сервер отклонил перезапуск службы через sudo.".into());}
                 release_operation(&grant.conn,"verify_restart",&grant.remote,unit,&[]).await?
             } else {
-                release_operation(&grant.conn,"restart",&grant.remote,unit,&[]).await?
+                release_operation_checked(&grant.conn,"restart",&grant.remote,unit,&[],before_restart).await?
             }
         } else {
             mcp::run(&grant.conn, command, None).await?
@@ -800,6 +950,115 @@ async fn operate(app: &App, req: &Value) -> Result<Value, String> {
     };
     result["server"] = card["id"].clone();
     result["user"] = json!(host.username);
+    Ok(result)
+}
+
+fn script_fingerprint(data: &Inner, host: &Host) -> String {
+    data.trusted.get(&Host::system_endpoint(&host.host, host.port))
+        .or_else(|| data.host_keys.get(&(host.host.clone(), host.port)))
+        .cloned().unwrap_or_default()
+}
+
+fn saved_script_scope(host: &Host, login: &str, directory: &str, connection: &Connection) -> ScriptScope {
+    ScriptScope {
+        server: host.id.clone(),
+        target: host.target(),
+        login: login.to_owned(),
+        fingerprint: connection.fingerprint().to_owned(),
+        directory: directory.to_owned(),
+    }
+}
+
+async fn run_script(
+    app: &App, grant: &Grant, cache_id: &str, epoch: u64, host: &Host,
+    login: &Value, script: Script, request_id: Uuid, mode: OperationAccess,
+) -> Result<Value, String> {
+    let login_id = login["id"].as_str().filter(|id| *id != "temporary-root")
+        .ok_or("Для запуска нужна сохранённая учётка SSH.")?;
+    if app.inner.lock().unwrap().mcp_script_requests.contains(&request_id) {
+        return Err("Запрос с таким requestId уже отправлялся. Проверьте результат на сервере.".into());
+    }
+    stage("Проверка файла скрипта", 30);
+    let info = mcp::run(&grant.conn, script.command("inspect", &grant.remote, "", ""), None).await?;
+    if info["exitCode"] != 0 {
+        return Err(format!("Не удалось проверить файл скрипта: {}", info["stderr"].as_str().unwrap_or("")));
+    }
+    let info: Value = serde_json::from_str(info["stdout"].as_str().unwrap_or(""))
+        .map_err(|_| "Сервер не подтвердил файл скрипта.")?;
+    let sha256 = info["sha256"].as_str().filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("Сервер не вернул SHA-256 скрипта.")?;
+    let uid = info["uid"].as_u64().and_then(|id| u32::try_from(id).ok()).ok_or("Сервер не подтвердил UID.")?;
+    let directory = info["directory"].as_str().filter(|dir| dir.starts_with('/') && !dir.chars().any(char::is_control))
+        .ok_or("Сервер не подтвердил рабочую папку.")?;
+    let scope = saved_script_scope(host, login_id, directory, &grant.conn);
+    let can_remember = uid > 0 && login["sudo"] != true && !scope.fingerprint.is_empty()
+        && info["sealedScript"] == true;
+    let matching = |rule: &ScriptApproval| {
+        rule.scope == scope && rule.uid == uid && rule.sha256 == sha256 && rule.script == script
+    };
+    let approved = if mode == OperationAccess::Confirm && can_remember {
+        ScriptApproval::read(&app.profiles_path).map_err(|e| e.to_string())?
+            .into_iter().find(|rule| matching(rule) && grant.script_approvals.contains(&rule.id))
+    } else { None };
+    let message = format!("Запустить на «{}» под {}?\n\n{}",
+        host.label, host.target(), script.display_command(directory));
+    let remember = if mode == OperationAccess::Confirm && approved.is_none() {
+        request(app, message, "script", can_remember).await? == ApprovalChoice::Remember
+    } else { false };
+    let action = if remember || approved.is_some() { "run-approved" } else { "run" };
+    let command = script.command(action, directory, sha256, &uid.to_string());
+    let result = mcp::run_checked(&grant.conn, command, Some(std::io::Cursor::new(Vec::new())), || {
+        enabled(app)?;
+        let latest = app.snapshot();
+        let unchanged = latest["hosts"].as_array().into_iter().flatten().any(|card| {
+            card["id"] == grant.card["id"] && card["host"] == grant.card["host"]
+                && card["port"] == grant.card["port"]
+                && logins(card).iter().any(|entry| entry["id"] == login_id && entry == login)
+        });
+        let mut data = app.inner.lock().unwrap();
+        let current = data.mcp_connections.get(cache_id).is_some_and(|g| Arc::ptr_eq(&g.conn, &grant.conn)
+            && approved.as_ref().is_none_or(|rule| g.script_approvals.contains(&rule.id)));
+        if !data.mcp_preferences.enabled || epoch != data.grant_epoch || !current || !unchanged || grant.conn.is_closed()
+            || mcp::operation_access(&app.profiles_path, "run_script") != Ok(mode)
+            || script_fingerprint(&data, host) != scope.fingerprint
+        {
+            return Err("Доступ отозван или SSH-соединение изменилось. Запуск отменён.".into());
+        }
+        if data.mcp_script_requests.contains(&request_id) {
+            return Err("Запрос с таким requestId уже отправлялся. Проверьте результат на сервере.".into());
+        }
+        if data.mcp_script_requests.len() >= 4096 {
+            return Err("Достигнут предел запросов на запуск. Перезапустите SSHnesh.".into());
+        }
+        if approved.is_some() || remember {
+            let mut rules = ScriptApproval::read(&app.profiles_path).map_err(|e| e.to_string())?;
+            if let Some(approved) = &approved {
+                if !rules.iter().any(|rule| rule.id == approved.id && matching(rule)) {
+                    return Err("Разрешение на скрипт отозвано.".into());
+                }
+            }
+            if remember {
+                let id = if let Some(rule) = rules.iter().find(|rule| matching(rule)) {
+                    rule.id.clone()
+                } else {
+                    if rules.len() >= 64 {
+                        return Err("Удалите одно из сохранённых разрешений в настройках MCP.".into());
+                    }
+                    let id = random_id();
+                    rules.push(ScriptApproval { id: id.clone(), label: host.label.clone(), scope: scope.clone(),
+                        uid, sha256: sha256.to_owned(), script: script.clone() });
+                    profiles::write_json(&ScriptApproval::file(&app.profiles_path), &rules, true)
+                        .map_err(|e| format!("Не удалось сохранить разрешение: {e}"))?;
+                    id
+                };
+                data.mcp_script_approvals = rules;
+                data.mcp_connections.get_mut(cache_id).unwrap().script_approvals.insert(id);
+            }
+        }
+        data.mcp_script_requests.insert(request_id);
+        stage("Запуск отправлен на сервер. Ожидается результат", 600);
+        Ok(())
+    }).await?;
     Ok(result)
 }
 
@@ -819,7 +1078,9 @@ fn saved_sudo_password(app:&App,host:&Host,server_port:u16,saved:Option<&str>)->
 enum SudoOperation<'a> { CheckApache, Restart(&'a str) }
 
 // A password may only answer sudo's named-account challenge for one of these specific operations.
-async fn sudo_operation(conn:&Connection,user:&str,password:Zeroizing<String>,operation:SudoOperation<'_>)->Result<Value,String>{
+async fn sudo_operation(conn:&Connection,user:&str,password:Zeroizing<String>,operation:SudoOperation<'_>,
+    before_exec: impl Fn() -> Result<(), String>,
+)->Result<Value,String>{
     use russh::ChannelMsg;
     if password.contains(['\n','\r','\0']) {return Err("Пароль нельзя передать через строку ввода sudo.".into());}
     let mut channel=conn.channel_open_session().await.map_err(|e|e.to_string())?;
@@ -830,6 +1091,7 @@ async fn sudo_operation(conn:&Connection,user:&str,password:Zeroizing<String>,op
             format!("/usr/bin/systemctl restart {unit}")
         }
     };
+    before_exec()?;
     channel.exec(true,format!("/usr/bin/sudo -S -p '[SSHnesh:%p]' -- {command}")).await.map_err(|e|e.to_string())?;
     
     let mut response=Vec::new();
@@ -843,6 +1105,7 @@ async fn sudo_operation(conn:&Connection,user:&str,password:Zeroizing<String>,op
                 if let Some((_,challenge))=text.split_once("[SSHnesh:") {
                     if let Some((account,_))=challenge.split_once(']') {
                         if account!=user{return Err("sudo запрашивает пароль другой учётной записи.".into());}
+                        before_exec()?;
                         let mut line=Zeroizing::new(password.as_bytes().to_vec());
                         line.push(b'\n');
                         channel.data(line.as_slice()).await.map_err(|e|e.to_string())?;
@@ -972,15 +1235,15 @@ async fn connection(
     let verifier_app = app.clone();
     let address = host.target();
     let endpoint = Host::system_endpoint(&host.host, host.port);
-    let progress=STAGES.try_with(|tx|tx.clone()).ok();
-    let verify = VerifyKey(Box::new(move |actual, algorithm| {
+    let progress=RELAY.try_with(|tx|tx.clone()).ok();
+    let verify = VerifyKey::new(move |actual, algorithm| {
         let (tx, rx) = oneshot::channel();
         if let Some(expected) = &print {
             let _ = tx.send(actual == *expected);
             return rx;
         }
         let (app, endpoint, address) = (verifier_app.clone(), endpoint.clone(), address.clone());
-        if let Some(tx)=&progress {let _=tx.send(("Ожидается проверка ключа SSH-сервера в SSHnesh",90));}
+        if let Some(tx)=&progress {let _=tx.send(RelayEvent::Stage("Ожидается проверка ключа SSH-сервера в SSHnesh",90));}
         let progress=progress.clone();
         tauri::async_runtime::spawn(async move {
             let mut tx = tx;
@@ -1001,11 +1264,11 @@ async fn connection(
             if ok {
                 d.trusted = pins;
             }
-            if ok {if let Some(progress)=progress {let _=progress.send(("Аутентификация SSH",30));}}
+            if ok {if let Some(progress)=progress {let _=progress.send(RelayEvent::Stage("Аутентификация SSH",30));}}
             let _ = tx.send(ok);
         });
         rx
-    }));
+    });
     match auth {
         SessionAuth::Password(p) => {
             ssh::open(&host.host, host.port, &host.username, p, verify).await

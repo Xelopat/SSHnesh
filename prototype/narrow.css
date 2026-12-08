@@ -247,6 +247,34 @@ button.login-connect { margin-top:22px; padding:10px 16px; background:#8ce3c4; c
 .mcp-preferences {max-width:660px;margin:14px 0;padding:16px}
 .mcp-preferences h2 {margin:0 0 6px;font-size:17px}
 .mcp-preferences .mcp-content {padding:0}
+.native-mcp .mcp-operations {margin-top:16px;padding:12px 0 0}
+.mcp-operation-list {border:1px solid var(--line);border-radius:8px}
+.mcp-operation-list {container-type:inline-size}
+.mcp-operation-row {display:grid;grid-template-columns:minmax(0,1fr) minmax(310px,56%);align-items:center;gap:8px;padding:6px 10px;min-height:44px}
+.mcp-operation-row + .mcp-operation-row {border-top:1px solid var(--line)}
+.mcp-operation-row small {display:block;margin-top:3px}
+.mcp-saved-scripts {margin-top:12px}
+.mcp-saved-scripts > div {margin-top:8px;color:var(--muted)}
+.mcp-saved-script {display:flex;align-items:start;gap:12px;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line)}
+.mcp-saved-script > span {min-width:0;overflow-wrap:anywhere}
+.mcp-saved-script code,.mcp-saved-script small {display:block;margin-top:3px}
+.mcp-saved-script button {flex:none}
+.mcp-mode-switch {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));min-width:0;margin:0;padding:2px;gap:2px;border:1px solid var(--line);border-radius:7px;background:var(--field)}
+.mcp-mode-switch label {position:relative;display:grid;min-width:0}
+.mcp-mode-switch input {position:absolute;inset:0;width:100%;height:100%;padding:0;margin:0;opacity:0;cursor:pointer}
+.mcp-mode-switch span {display:grid;place-items:center;min-height:28px;padding:3px 4px;border:1px solid transparent;border-radius:4px;text-align:center;color:var(--muted);font-size:11px;line-height:1.2}
+.mcp-mode-switch input:hover:not(:disabled) + span {background:#202d39;color:#e8edf3}
+.mcp-mode-switch input:checked + span {color:#eef2f6;background:#34424f;border-color:#485766}
+.mcp-mode-switch input[value=confirm]:checked + span {color:#ffdc91;background:#3a3123;border-color:#665434}
+.mcp-mode-switch input[value=allow]:checked + span {color:#b4f1de;background:#193b36;border-color:#326258}
+.mcp-mode-switch input:focus-visible + span {outline:2px solid var(--accent);outline-offset:1px}
+.mcp-mode-switch input:disabled {cursor:not-allowed}
+.mcp-mode-switch input:disabled + span {opacity:.48}
+@container (width < 490px) {
+  .mcp-operation-row {grid-template-columns:minmax(0,1fr);gap:5px}
+  .mcp-mode-switch span {min-height:34px}
+}
+.mcp-operations > .error:not(:empty) {margin-top:8px}
 
 form label.login-sudo { flex-direction:row; min-height:32px; cursor:pointer; }
 .login-sudo input { accent-color:var(--accent, #58d1bf); }

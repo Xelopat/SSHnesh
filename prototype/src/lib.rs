@@ -12,6 +12,8 @@ mod app;
 mod cloud;
 #[cfg(all(feature = "desktop-ui", not(mobile)))]
 mod mcp;
+#[cfg(all(feature = "desktop-ui", not(mobile)))]
+mod script_launch;
 #[cfg(feature = "desktop-ui")]
 mod oauth;
 

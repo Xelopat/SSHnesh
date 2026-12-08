@@ -128,6 +128,11 @@ def main():
             ask("read_logs", server="Fixture", unit="nginx.service; false")
             assert response()["isError"]
             ask("create_user", server="Fixture", user="preview-recipient")
+            assert "запрещена" in response()["content"][0]["text"]
+            preferences.write_text(json.dumps({"enabled": True, "operations": {
+                "create_user": "confirm", "issue_ssh_key": "confirm"
+            }}))
+            ask("create_user", server="Fixture", user="preview-recipient")
             gui(False)
             assert response()["isError"]
             assert subprocess.run(["getent", "passwd", "preview-recipient"]).returncode != 0
@@ -148,8 +153,18 @@ def main():
                 "-o", f"UserKnownHostsFile={known}", "-i", str(root / "recipient"), "preview-recipient@127.0.0.1",
                 "id -un", capture_output=True, timeout=10)
             assert login.stdout.strip() == "preview-recipient"
+            preferences.write_text(json.dumps({"enabled": True, "operations": {
+                "create_user": "allow", "issue_ssh_key": "allow"
+            }}))
+            ask("create_user", server="Fixture", user="preview-automatic")
+            result = response()
+            assert not result["isError"], result
+            run("id", "preview-automatic")
+            ask("issue_ssh_key", server="Fixture", user="preview-recipient", publicKey=key)
+            result = response()
+            assert not result["isError"], result
+            assert Path("/home/preview-recipient/.ssh/authorized_keys").read_text().count(key.split()[1]) == 1
             ask("issue_ssh_key", server="Fixture", user="preview-admin", publicKey=key)
-            gui(True)
             assert response()["isError"]
             config.write_text(json.dumps([dict(profile, fingerprint="SHA256:" + "A" * 43)]))
             ask("disk_usage", server="Fixture")

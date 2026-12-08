@@ -22,7 +22,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const state = await api.state();
       refresh(state);
       if (state.sync.remembered && !state.sync.unlocked && !state.sync.busy) {
-        await call('syncTransfer','unlock','',{});
+        await call('syncTransfer','unlock','',{onFocus:true});
       }
     } catch {
       // The vault stays locked and can be opened with its master password.
@@ -42,6 +42,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const d = document.createElement('dialog');
     d.innerHTML = '<form method="dialog"><h2>Запрос MCP</h2><p style="white-space:pre-wrap;overflow-wrap:anywhere"></p><div class="actions"><button value="deny" autofocus>Отмена</button><button value="allow">Разрешить</button></div></form>';
     d.querySelector('p').textContent = payload.message;
+    if (payload.kind === 'script') {
+      d.querySelector('h2').textContent = 'Запуск скрипта';
+      d.querySelector('[value=allow]').textContent = 'Запустить';
+      if (payload.canRemember) {
+        const remember = document.createElement('button');
+        remember.value = 'remember';
+        remember.textContent = 'Запустить и запомнить';
+        d.querySelector('.actions').append(remember);
+      }
+    }
     const secret=payload.kind==='secret';
     if(secret){
       const input=document.createElement('input');input.type='password';input.autocomplete='off';input.required=true;
@@ -55,11 +65,12 @@ document.addEventListener('DOMContentLoaded', () => {
     approvals.set(payload.id,d);
     d.onclose = () => {
       if(approvals.delete(payload.id)){
-        const ok=d.returnValue==='allow';
+        const remember = d.returnValue === 'remember';
+        const ok=d.returnValue==='allow' || remember;
         if(secret){const field=d.querySelector('input');void call('mcpSecret',payload.id,ok?field.value:null).catch(()=>{});field.value='';}
         else if(ok && payload.kind==='unlock'){
           void api.unlockKeys().then(()=>api.state()).then(s=>call('mcpDecision',payload.id,s.sync.unlocked)).catch(()=>call('mcpDecision',payload.id,false)).catch(()=>{});
-        }else void call('mcpDecision',payload.id,ok).catch(()=>{});
+        }else void call('mcpDecision',payload.id,ok,remember).catch(()=>{});
       }
       d.remove();
     };
@@ -71,9 +82,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const mcp = document.querySelector('#mcp-panel');
   const config = mcp.querySelector('#config');
   mcp.classList.add('native-mcp');
-  mcp.querySelector('h2').textContent = 'Доступ Codex';
-  config.textContent = 'Скопировать команду';
-  config.title = 'Скопировать команду подключения SSHnesh к Codex';
+  mcp.querySelector('h2').textContent = 'MCP';
+  config.textContent = 'Скопировать конфигурацию';
+  config.title = 'Скопировать конфигурацию локального MCP-сервера';
   const startup = document.createElement('label');
   startup.className = 'mcp-option';
   const enableAtLaunch = document.createElement('input');
@@ -91,10 +102,22 @@ document.addEventListener('DOMContentLoaded', () => {
   const setup = document.createElement('details');
   setup.className = 'mcp-setup';
   const setupTitle = document.createElement('summary');
-  setupTitle.textContent = 'Как подключить Codex';
+  setupTitle.textContent = 'Как подключить MCP-клиент';
   const hint = document.createElement('p');
-  hint.textContent = 'Выполните команду в терминале и откройте новый чат Codex.';
-  setup.append(setupTitle, hint, config);
+  hint.textContent = 'Добавьте локальный MCP-сервер с транспортом stdio. Команда — полный путь к SSHnesh, аргумент — --mcp. Если клиент принимает JSON, скопируйте готовую конфигурацию.';
+  const codex = document.createElement('button');
+  codex.textContent = 'Скопировать команду для Codex';
+  codex.onclick = async () => {
+    try { await call('mcpCodexCommand'); codexStatus.textContent = 'Команда Codex скопирована.'; }
+    catch (error) { codexStatus.textContent = error.message; }
+  };
+  const codexStatus = document.createElement('span');
+  codexStatus.setAttribute('role', 'status');
+  codexStatus.className = 'muted';
+  const setupActions = document.createElement('div');
+  setupActions.className = 'actions';
+  setupActions.append(config, codex, codexStatus);
+  setup.append(setupTitle, hint, setupActions);
   mcp.querySelector('#mcp-content').replaceChildren(startup, setup);
   if (!api.mobileLineInput) {
     void api.state().then(state => {
@@ -110,9 +133,10 @@ document.addEventListener('DOMContentLoaded', () => {
     section.setAttribute('aria-labelledby','settings-mcp-title');
     const title = mcp.querySelector('h2');
     title.id = 'settings-mcp-title';
-    title.textContent = 'MCP · Доступ Codex';
+    title.textContent = 'MCP';
     section.append(title, mcp.querySelector('#mcp-content'));
     document.querySelector('#home-settings').append(section);
+    setupMcpOperations(section.querySelector('#mcp-content'));
   }
   {
     const accountTab=document.querySelector('#home-nav [data-section="sync"]');
@@ -124,6 +148,130 @@ document.addEventListener('DOMContentLoaded', () => {
     document.querySelector('#generate-key').hidden = false;
   }
 });
+
+const operationModes = { deny: 'Запрещено', confirm: 'С подтверждением', allow: 'Всегда разрешено' };
+const operationDetails = {
+  request_unlock: 'С ключом устройства достаточно подтверждения. Без ключа введите мастер-пароль в SSHnesh.',
+  restart_service: 'Для перезапуска без дополнительных запросов подтвердите конкретную службу при подключении.',
+  install_release: 'Установка ZIP или TAR в папку проекта на сервере и перезапуск его службы.',
+};
+
+function setupMcpOperations(container) {
+  const panel = document.createElement('section');
+  panel.className = 'mcp-operations';
+  panel.innerHTML = '<h3>Операции</h3><div class="mcp-operation-list"></div><details class="mcp-saved-scripts"><summary>Разрешённые команды</summary><div></div></details><p role="status" class="error"></p>';
+  container.append(panel);
+  const list = panel.querySelector('.mcp-operation-list');
+  const status = panel.querySelector('[role=status]');
+  const saved = panel.querySelector('.mcp-saved-scripts > div');
+  let savedRules = '';
+  const rows = new Map();
+  function createRow(operation) {
+    const row = document.createElement('div');
+    row.className = 'mcp-operation-row';
+    const label = document.createElement('span');
+    const title = document.createElement('span');
+    title.id = `mcp-operation-${operation.id}`;
+    title.textContent = operation.label;
+    const group = document.createElement('fieldset');
+    group.className = 'mcp-mode-switch';
+    group.setAttribute('aria-labelledby', title.id);
+    const controls = new Map();
+    for (const [value, text] of Object.entries(operationModes)) {
+      const segment = document.createElement('label');
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = title.id;
+      radio.value = value;
+      radio.disabled = value === 'allow' && !operation.allowUnattended;
+      const caption = document.createElement('span');
+      caption.textContent = text;
+      segment.append(radio, caption);
+      group.append(segment);
+      controls.set(value, radio);
+    }
+    const initial = document.createElement('small');
+    initial.className = 'muted';
+    initial.textContent = `По умолчанию: ${operationModes[operation.defaultMode]}`;
+    initial.hidden = true;
+    label.append(title);
+    if (operationDetails[operation.id]) {
+      const detail = document.createElement('small');
+      detail.id = `${title.id}-detail`;
+      detail.className = 'muted';
+      detail.textContent = operationDetails[operation.id];
+      label.append(detail);
+      group.setAttribute('aria-describedby', detail.id);
+    }
+    label.append(initial);
+    row.append(label, group);
+    list.append(row);
+    const item = { controls, initial, mode: operation.mode };
+    group.onchange = async ({ target }) => {
+      const desired = target.value;
+      const wasFocused = group.contains(document.activeElement);
+      group.disabled = true;
+      status.textContent = '';
+      try {
+        await call('mcpOperationAccess', operation.id, desired);
+        item.mode = desired;
+        item.initial.hidden = desired === operation.defaultMode;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        group.disabled = false;
+        const selected = controls.get(item.mode);
+        selected.checked = true;
+        if (wasFocused && document.activeElement === document.body) selected.focus({preventScroll:true});
+      }
+    };
+    return item;
+  }
+  const render = ({ mcp }) => {
+    for (const operation of mcp.operations ?? []) {
+      if (!rows.has(operation.id)) rows.set(operation.id, createRow(operation));
+      const item = rows.get(operation.id);
+      item.mode = operation.mode;
+      item.controls.get(operation.mode).checked = true;
+      item.initial.hidden = operation.mode === operation.defaultMode;
+    }
+    const rules = mcp.scriptApprovals ?? [];
+    const next = JSON.stringify(rules);
+    if (next === savedRules) return;
+    savedRules = next;
+    if (!rules.length) {
+      saved.textContent = 'Сохранённых разрешений нет.';
+      return;
+    }
+    saved.replaceChildren(...rules.map(({id, label, scope, script, sha256}) => {
+      const row = document.createElement('div');
+      row.className = 'mcp-saved-script';
+      const details = document.createElement('span');
+      const title = document.createElement('strong');
+      title.textContent = `${label} · ${scope.target}`;
+      const command = document.createElement('code');
+      command.textContent = `${script.interpreter} · ${script.path} ${JSON.stringify(script.args)}`;
+      const meta = document.createElement('small');
+      meta.className = 'muted';
+      meta.textContent = `${scope.directory} · SHA-256 ${sha256}`;
+      details.append(title, command, meta);
+      const revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.textContent = 'Отозвать';
+      revoke.onclick = async () => {
+        revoke.disabled = true;
+        status.textContent = '';
+        try { await call('mcpForgetScript', id); }
+        catch (error) { status.textContent = error.message; }
+        finally { revoke.disabled = false; }
+      };
+      row.append(details, revoke);
+      return row;
+    }));
+  };
+  api.onState(render);
+  void api.state().then(render).catch(error => { status.textContent = error.message; });
+}
 
 async function editServerAccounts(host, selectedRole='debug') {
   const profile=await call('serverAccounts',host.id);

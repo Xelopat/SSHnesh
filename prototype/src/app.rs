@@ -84,19 +84,26 @@ pub(crate) struct Inner {
     #[cfg(not(mobile))]
     active: Option<crate::active::Window>,
     #[cfg(not(mobile))]
-    mcp_enabled: bool,
+    mcp_preferences: profiles::McpPreferences,
     #[cfg(not(mobile))]
     pub(crate) mcp_connections: HashMap<String,app_mcp::Grant>,
     #[cfg(not(mobile))]
-    chat_grants: std::collections::HashSet<String>,
-    #[cfg(not(mobile))]
     grant_epoch: u64,
-    #[cfg(not(mobile))]
-    chat_prompt: Arc<tokio::sync::Mutex<()>>,
     #[cfg(not(mobile))]
     mcp_secrets: HashMap<String,oneshot::Sender<Option<Zeroizing<String>>>>,
     #[cfg(not(mobile))]
-    mcp_approvals: HashMap<String,oneshot::Sender<bool>>,
+    mcp_approvals: HashMap<String,oneshot::Sender<crate::mcp::ApprovalChoice>>,
+    #[cfg(not(mobile))]
+    mcp_script_requests: std::collections::HashSet<Uuid>,
+    #[cfg(not(mobile))]
+    mcp_script_approvals: Vec<crate::script_launch::ScriptApproval>,
+}
+
+impl Inner {
+    #[cfg(not(mobile))]
+    pub(super) fn mcp_prompt_pending(&self) -> bool {
+        !self.mcp_approvals.is_empty() || !self.mcp_secrets.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -174,7 +181,7 @@ impl App {
         let target = active
             .selection
             .as_ref()
-            .filter(|_| data.mcp_enabled)
+            .filter(|_| data.mcp_preferences.enabled)
             .and_then(|(id, generation)| {
                 let session = Self::input_session(data, id, generation).ok()?;
                 Some(crate::active::Target {
@@ -244,13 +251,20 @@ impl App {
             })
             .collect();
         #[cfg(not(mobile))]
-        let mcp_enabled = data.mcp_enabled;
+        let mcp_enabled = data.mcp_preferences.enabled;
         #[cfg(mobile)]
         let mcp_enabled = false;
         let (mcp, clients) = (
             json!({"enabled":mcp_enabled,"approvalMode":"manual","pending":[],"history":data.mcp_history}),
             0,
         );
+        #[cfg(not(mobile))]
+        let mcp = {
+            let mut mcp = mcp;
+            mcp["operations"] = crate::mcp::operation_settings(&data.mcp_preferences);
+            mcp["scriptApprovals"] = json!(data.mcp_script_approvals);
+            mcp
+        };
         #[cfg(not(mobile))]
         let active_context = data.active.as_ref().is_some_and(|active| active.enabled);
         #[cfg(mobile)]
@@ -412,7 +426,7 @@ impl App {
             (host.host.clone(), host.port),
             host.target(),
         );
-        let verifier = VerifyKey(Box::new(move |fingerprint, algorithm| {
+        let verifier = VerifyKey::new(move |fingerprint, algorithm| {
             let (send, receive) = oneshot::channel();
             let mut data = app.inner.lock().unwrap();
             let known = data.trusted.get(&Host::system_endpoint(&endpoint.0,endpoint.1)).or_else(||data.host_keys.get(&endpoint)).cloned();
@@ -434,7 +448,7 @@ impl App {
                 }
             }
             receive
-        }));
+        });
         let connection = tokio::time::timeout(Duration::from_secs(110), async {
             match auth {
                 SessionAuth::Agent => ssh::open_agent(&host.host,host.port,&host.username,verifier).await,
@@ -779,10 +793,29 @@ async fn dispatch(
         }
         #[cfg(not(mobile))]
         "mcpDecision" => {
+            use crate::mcp::ApprovalChoice;
             let id=string(&args,0)?;
             let yes=read_arg::<bool>(&args,1)?;
             let pending=app.inner.lock().unwrap().mcp_approvals.remove(id).ok_or("Запрос уже закрыт.")?;
-            let _=pending.send(yes);
+            let choice = match (yes, args.get(2).and_then(Value::as_bool)) {
+                (true, Some(true)) => ApprovalChoice::Remember,
+                (true, _) => ApprovalChoice::Once,
+                (false, _) => ApprovalChoice::Deny,
+            };
+            let _=pending.send(choice);
+        }
+        #[cfg(not(mobile))]
+        "mcpForgetScript" => {
+            let id = string(&args, 0)?;
+            let mut data = app.inner.lock().unwrap();
+            let mut rules = crate::script_launch::ScriptApproval::read(&app.profiles_path).map_err(|e| e.to_string())?;
+            rules.retain(|rule| rule.id != id);
+            profiles::write_json(&crate::script_launch::ScriptApproval::file(&app.profiles_path), &rules, true)
+                .map_err(|e| e.to_string())?;
+            data.mcp_script_approvals = rules;
+            data.grant_epoch = data.grant_epoch.wrapping_add(1);
+            drop(data);
+            app.changed();
         }
         "state" => return Ok(app.snapshot()),
         "terminalSettings" => {
@@ -828,7 +861,7 @@ async fn dispatch(
                 return Err("Дождитесь открытия хранилища.".into());
             }
             #[cfg(not(mobile))]
-            if args.first().and_then(Value::as_str)!=Some("background"){data.mcp_connections.clear(); data.chat_grants.clear(); data.grant_epoch=data.grant_epoch.wrapping_add(1);}
+            if args.first().and_then(Value::as_str)!=Some("background"){data.mcp_connections.clear(); data.grant_epoch=data.grant_epoch.wrapping_add(1);}
             data.cloud = None;
             data.cloud_owner = None;
             drop(data);
@@ -886,9 +919,42 @@ async fn dispatch(
         "mcpOnStartup" => {
             let enabled = read_arg::<bool>(&args, 0)?;
             let mut data = app.inner.lock().unwrap();
-            profiles::set_mcp_enabled(&app.profiles_path, enabled).map_err(|e| e.to_string())?;
-            if !enabled {data.mcp_connections.clear(); data.chat_grants.clear(); data.grant_epoch=data.grant_epoch.wrapping_add(1);}
-            data.mcp_enabled = enabled;
+            let mut prefs = profiles::mcp_preferences(&app.profiles_path).map_err(|e| e.to_string())?;
+            prefs.enabled = enabled;
+            profiles::save_mcp_preferences(&app.profiles_path, &prefs).map_err(|e| e.to_string())?;
+            if !enabled {
+                data.mcp_connections.clear();
+                data.mcp_approvals.clear();
+                data.mcp_secrets.clear();
+                data.grant_epoch = data.grant_epoch.wrapping_add(1);
+            }
+            data.mcp_preferences = prefs;
+            drop(data);
+            app.changed();
+        }
+        #[cfg(not(mobile))]
+        "mcpOperationAccess" => {
+            use profiles::OperationAccess;
+            let name = string(&args, 0)?;
+            let mode = read_arg::<OperationAccess>(&args, 1)?;
+            let op = crate::mcp::operation(name).ok_or("Неизвестная операция MCP.")?;
+            if mode == OperationAccess::Allow && !op.allow_unattended {
+                return Err("Для этой операции требуется подтверждение.".into());
+            }
+            let mut data = app.inner.lock().unwrap();
+            let mut prefs = profiles::mcp_preferences(&app.profiles_path).map_err(|e| e.to_string())?;
+            if mode == op.default { prefs.operations.remove(name); }
+            else { prefs.operations.insert(name.to_owned(), mode); }
+            profiles::save_mcp_preferences(&app.profiles_path, &prefs).map_err(|e| e.to_string())?;
+            data.mcp_preferences = prefs;
+            if name == "restart_service" {
+                for grant in data.mcp_connections.values_mut() {
+                    grant.restart_approved = false;
+                }
+            }
+            data.mcp_approvals.clear();
+            data.mcp_secrets.clear();
+            data.grant_epoch = data.grant_epoch.wrapping_add(1);
             drop(data);
             app.changed();
         }
@@ -952,19 +1018,24 @@ async fn dispatch(
             return Ok(Value::Null);
         }
         #[cfg(not(mobile))]
-        "config" => {
+        "config" | "mcpCodexCommand" => {
             use tauri_plugin_clipboard_manager::ClipboardExt;
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let path = exe.to_string_lossy();
-            let quoted = if cfg!(windows) {
-                format!("'{}'", path.replace('\'', "''"))
+            let text = if action == "config" {
+                serde_json::to_string_pretty(&json!({"mcpServers":{"sshnesh":{"command":path,"args":["--mcp"]}}}))
+                    .map_err(|error| error.to_string())?
             } else {
-                format!("'{}'", path.replace('\'', "'\"'\"'"))
+                let quoted = if cfg!(windows) {
+                    format!("'{}'", path.replace('\'', "''"))
+                } else {
+                    crate::script_launch::shell_word(&path)
+                };
+                format!("codex mcp add sshnesh -- {quoted} --mcp --confirm-in-chat")
             };
-            let command = format!("codex mcp add sshnesh -- {quoted} --mcp");
             app.handle
                 .clipboard()
-                .write_text(command)
+                .write_text(text)
                 .map_err(|e| e.to_string())?;
         }
         "defaultLocal" | "chooseLocal" | "listLocal" | "listFiles" | "transferFile" => {
@@ -1270,7 +1341,8 @@ pub(crate) fn run() {
             #[cfg(not(mobile))]
             {
                 crate::active::prune(&path);
-                inner.mcp_enabled = profiles::mcp_enabled(&path).unwrap_or(false);
+                inner.mcp_preferences = profiles::mcp_preferences(&path).unwrap_or_default();
+                inner.mcp_script_approvals = crate::script_launch::ScriptApproval::read(&path).unwrap_or_default();
                 inner.mcp_history=std::fs::File::open(path.with_file_name("mcp-history.json")).ok()
                     .and_then(|f|serde_json::from_reader(f).ok()).unwrap_or_default();
                 inner.mcp_history.truncate(200);
